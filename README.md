@@ -73,6 +73,8 @@ src/digital_twin/       Digital Twin Abstraction Layer (combines the three embed
 src/fusion_layer/       Generative Semantic Fusion Layer
 src/governance/         De-identification checks, audit logging, fairness stub
 src/db/                 SQLAlchemy engine/session, swappable via DATABASE_URL
+migrations/             Alembic migrations -- every schema change goes through one, see
+                         Schema migrations below
 api/                    FastAPI app
 app/                    Streamlit UI
 data/raw/emr/            Synthea FHIR R4 Bundle JSON, one file per patient (filenames as
@@ -191,6 +193,34 @@ path automatically. Every model in this project is a standard SQLAlchemy table w
 column types (strings, integers, floats, JSON), so nothing in `src/`, `api/`, or `app/` needs to
 change either way.
 
+### Schema migrations (Alembic)
+
+Every schema change goes through an Alembic migration -- no more manual drop-and-recreate of a
+populated table. `api/main.py` runs `alembic upgrade head` automatically on startup
+(`src/db/migrate.py`), against whatever `DATABASE_URL` resolves to, so starting the app is still
+the only setup step for a fresh database: a brand-new `DATABASE_URL` gets every table created
+from scratch, while an already-current database (including the demo database baked into the
+Docker image) is a no-op.
+
+To add a schema change yourself:
+
+```bash
+alembic revision --autogenerate -m "describe the change"
+alembic upgrade head   # or just restart the app -- it runs this itself
+```
+
+`migrations/env.py` enables SQLite "batch mode" (`render_as_batch`), which is what actually
+lets a migration `ALTER` an already-populated SQLite table (add/drop a column, change a
+constraint) -- SQLite itself doesn't support most `ALTER TABLE` forms directly, so Alembic works
+around it by rebuilding the table under the hood (copy to a temp table with the new schema, copy
+the rows, swap) rather than needing a brand-new table.
+
+**One-time step if you have a pre-Alembic local database:** if your own `data/processed/twin.db`
+already has `digital_twins`/`hypotheses`/`audit_log` populated from before this project adopted
+Alembic, run `alembic stamp head` once (not `upgrade head`, which would try to re-create tables
+that already exist) to mark it as current without touching any data. The project's own committed
+baseline database has already had this done.
+
 ## Tests
 
 ```bash
@@ -203,6 +233,6 @@ or inside Docker:
 docker compose run --rm app pytest
 ```
 
-87 tests across nine test files, covering all seven phases (EMR, wearable, genomics, digital twin
-+ orchestration, fusion layer, governance, API) -- pass in both environments. See PROGRESS.md's
-Test Status section for the full history and per-phase breakdown.
+111 tests across ten test files, covering all seven phases (EMR, wearable, genomics, digital twin
++ orchestration, fusion layer, governance, API, Alembic migrations) -- pass in both environments.
+See PROGRESS.md's Test Status section for the full history and per-phase breakdown.

@@ -6,6 +6,7 @@ requests
 
 # Database
 sqlalchemy
+alembic
 chromadb
 
 # Governance / de-identification (Section 7, governance layer)

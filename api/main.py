@@ -11,7 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from api.schemas import DomainEmbedding, DomainResponse, FullTwinResponse, HypothesesResponse, PatientsResponse
-from src.db.base import Base
+from src.db.migrate import run_migrations_to_head
 from src.db.session import engine, get_db
 from src.digital_twin.retrieval import DOMAINS, get_twin, get_twin_domain, list_patient_ids
 from src.fusion_layer.retrieval import get_hypotheses_for_patient
@@ -19,10 +19,13 @@ from src.fusion_layer.retrieval import get_hypotheses_for_patient
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Every model in the project shares this one declarative Base (src/db/base.py), so this
-    # creates every table -- digital_twins, hypotheses, audit_log -- that doesn't exist yet,
-    # the same way each phase's own test fixtures and verification scripts already do.
-    Base.metadata.create_all(bind=engine)
+    # Brings the schema to Alembic's "head" revision on startup -- creates every table from
+    # scratch on a brand-new database (e.g. a fresh clone with no baked-in demo DB), and is a
+    # safe no-op on a database already at head (e.g. the pre-populated demo DB baked into the
+    # Docker image, already stamped there -- see PROGRESS.md's Alembic adoption notes). Replaces
+    # the earlier Base.metadata.create_all(bind=engine) call, which could only ever add missing
+    # tables, never alter an existing one.
+    run_migrations_to_head()
     yield
 
 

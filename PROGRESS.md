@@ -2,11 +2,14 @@
 
 ## Current Phase
 
-Phase 11 -- Deployment: Render Blueprint (render.yaml)
+Phase 12 -- Adopt Alembic for schema migrations
 
 ## Status
 
-Complete -- all 8 original phases plus all three post-review refinements complete
+Complete -- all 8 original phases plus all four post-review refinements complete. Next up (per
+a scoped plan agreed with the user, not yet started): query/trace layer, missing-data detection,
+a persisted cross-source identity-mapping table, a real-1000-Genomes-data attempt, and
+run-from-the-app actions behind an opt-in flag. See Next Steps.
 
 | Phase | Name | Status |
 |---|---|---|
@@ -22,6 +25,7 @@ Complete -- all 8 original phases plus all three post-review refinements complet
 | 9 | Clinical-language hypotheses (refinement) | Complete |
 | 10 | Deployment: bake in the demo database (refinement) | Complete |
 | 11 | Deployment: Render Blueprint (refinement) | Complete |
+| 12 | Adopt Alembic for schema migrations (refinement) | Complete |
 
 ## Completed
 
@@ -626,6 +630,105 @@ mirroring `docker-compose.yml`'s local two-service setup but for Render's hosted
       (optional, `sync: false`) only because docker-compose.yml's `app` service already exposes
       that exact same hook
 
+**Phase 12 -- Adopt Alembic for schema migrations**: closes the Known Issues item that's bitten
+this project once already -- Phase 9 had to drop and recreate `digital_twins`/`hypotheses` by
+hand because `Base.metadata.create_all()` can only ever add a missing table, never `ALTER` an
+existing one. First of the user's five requested fixes, done first per the agreed phase order
+(Alembic unblocks the rest cleanly, since missing-data detection and the identity-mapping table
+both want new columns/tables)
+- [x] Added `alembic` to `requirements.txt`; ran `alembic init migrations` -- a top-level
+      `migrations/` directory (not the default `alembic/`, to match this project's plain-English
+      top-level directory naming) plus `alembic.ini` at the project root
+- [x] `migrations/env.py` rewritten so Alembic shares the project's single source of truth for
+      both *what* the schema should be and *where* the database is, rather than introducing a
+      second, divergence-prone copy of either:
+      - `target_metadata = Base.metadata` (`src/db/base.py`), with `src.digital_twin.models`/
+        `src.fusion_layer.models`/`src.governance.models` imported solely for the side effect of
+        registering their tables -- autogenerate (and a from-scratch `upgrade head`) only sees a
+        table whose model module has actually been imported here
+      - URL resolution: `config.get_main_option("sqlalchemy.url") or DATABASE_URL` (imported
+        from `src.db.session`) -- the normal CLI path (`alembic upgrade head`, no override) reads
+        whatever `DATABASE_URL` the shell environment resolves to, identically to how the app
+        itself connects, with zero extra config; a Python-driven caller (tests; see below) can
+        still override the target database explicitly via `Config.set_main_option(...)` without
+        touching process environment variables. Deliberately does *not* import `src.db.session`'s
+        already-built `engine` singleton -- Alembic always manages its own connection; matching
+        URLs is what actually needs to be consistent, not object identity
+      - `render_as_batch=True` when the dialect is `sqlite` -- the actual mechanism that fixes
+        the Phase 9 problem. SQLite can't `ALTER TABLE` to add/drop a column or change a
+        constraint directly; batch mode works around this by rebuilding the table under the hood
+        (copy to a temp table with the new schema, copy the rows, swap) instead of needing a
+        manual drop-and-recreate. Gated on dialect since Postgres doesn't need (and doesn't want)
+        this workaround
+      - `alembic.ini`'s placeholder `sqlalchemy.url` left blank rather than hardcoded, since
+        `env.py` ignores it unless something has explicitly set it
+- [x] Generated the baseline revision (`migrations/versions/30894153b2bf_...py`) via
+      `alembic revision --autogenerate` run against a brand-new, empty throwaway SQLite file
+      (not the real database) -- guarantees the generated migration is a clean "create everything
+      from scratch" script reflecting exactly the current 3 tables' columns/types/nullability/
+      constraints/indexes, not a diff against whatever state the real database happened to be in.
+      Inspected the generated file by hand before trusting it; matches `DigitalTwin`/`Hypothesis`/
+      `AuditLogEntry` column-for-column, including `digital_twins`' `UniqueConstraint` and both
+      tables' `patient_id` index
+- [x] Verified, methodically, before touching the real database (per the user's explicit "test on
+      a copy first"):
+      1. `alembic upgrade head` against a fresh empty file creates all 3 tables + `alembic_version`,
+         schema matching the models exactly
+      2. `alembic stamp head` against a byte-for-byte copy of the real, populated
+         `data/processed/twin.db` changes nothing except adding the `alembic_version` bookkeeping
+         table -- row counts (5 digital_twins, 2 hypotheses, 376 audit_log) and actual content
+         (hypothesis text, embedding lengths) identical before/after, confirmed by direct query,
+         not just "no error was raised"
+      3. The actual point of adopting this: added a throwaway test migration that adds a column
+         to `digital_twins` via `batch_alter_table`, ran `alembic upgrade head` against the
+         stamped copy, confirmed the column appears *and* all 5 rows' data survives intact --
+         this is the exact operation Phase 9 couldn't do and had to work around by hand. Deleted
+         the throwaway migration file (and its `__pycache__` artifact) afterward; it was never
+         applied to the real database and never entered the committed migration history
+      4. Backed up the real `data/processed/twin.db` (MD5-verified identical to the copy already
+         tested) before running `alembic stamp head` against it for real -- row counts and content
+         confirmed identical afterward, `alembic_version` now present at the baseline revision
+- [x] `src/db/migrate.py` (new) -- `run_migrations_to_head()`, a thin programmatic wrapper
+      (`alembic.command.upgrade(cfg, "head")` with an absolute `script_location`, robust to
+      whatever the calling process's working directory is) around the exact same operation the
+      CLI performs. `api/main.py`'s `lifespan` now calls this instead of
+      `Base.metadata.create_all(bind=engine)` -- a deliberate, flagged behavior change: a
+      brand-new database still gets its schema created automatically on first app startup (zero
+      new manual setup step, preserving this project's existing "it just works" ergonomics), but
+      it now happens via a real migration rather than `create_all`'s "add missing tables only,
+      never alter" limitation. Safe to call against a database already at `head` (e.g. the
+      demo database baked into the Docker image, already stamped there) -- a no-op, same as
+      `alembic upgrade head` would be from the CLI
+- [x] `tests/test_migrations.py` (new, 6 tests) -- all against throwaway `tmp_path` SQLite files,
+      never the real database: `target_metadata` actually includes all 3 known tables (guards
+      against a future model file existing but never being imported in `env.py`, which would make
+      autogenerate silently blind to it); a fresh `upgrade head` creates every table, with exactly
+      the columns/nullability `Base.metadata` expects for `digital_twins` specifically (the table
+      that mattered most in Phase 9); `upgrade head` is idempotent (running it twice doesn't
+      error or duplicate anything); `stamp head` against a database populated the
+      `Base.metadata.create_all()` way (simulating "a pre-Alembic populated database") never
+      touches the row it finds there; `run_migrations_to_head()` (the function the API's lifespan
+      calls) honors `DATABASE_URL` -- this last one runs in a genuine subprocess rather than
+      reloading `src.db.session` in-process, specifically because an in-process reload would risk
+      leaving the test session's shared `src.db.session` module pointed at a throwaway path for
+      every test that runs afterward (`monkeypatch`'s own env var revert happens *after* the test
+      function returns, too late for an in-test reload to undo cleanly) -- caught and fixed before
+      this ever became a real flaky-test-suite risk, not after
+- [x] Verified end-to-end in Docker, not just locally: rebuilt the image (now bakes in the
+      already-stamped database, since stamping the real file before building means the baked-in
+      copy carries `alembic_version` along automatically -- no extra Docker step needed); ran the
+      container with the baked-in database (already at head -- confirmed `/patients`/`/hypotheses`
+      serve the real 5 patients and both hypotheses unchanged); ran it again with `DATABASE_URL`
+      pointed at a location with no database file at all (confirmed a real migration runs --
+      `Running upgrade -> 30894153b2bf` in the logs, not silence -- and creates the schema
+      correctly); confirmed `docker compose up`'s normal volume-mounted local-dev flow is
+      unaffected
+- [x] README.md -- new "Schema migrations (Alembic)" subsection: how startup now works, how to
+      add a future schema change (`alembic revision --autogenerate` then restart the app, or
+      `alembic upgrade head` directly), and the one-time `alembic stamp head` step documented for
+      anyone with their own pre-Alembic local database (not the project's own committed baseline,
+      which is already stamped)
+
 ## Test Status
 
 Verified in both environments:
@@ -850,6 +953,29 @@ scheme, the exact shape Render's `fromService`/`hostport` produces) against a re
 container, then loaded it in a browser and confirmed it rendered real patient/hypothesis data
 rather than failing on a malformed URL.
 
+**Phase 12 -- Alembic (2026-11-10)**, 6 new tests, all against throwaway `tmp_path` SQLite files:
+
+Local venv:
+```
+111 passed, 1 warning in 205.20s (0:03:25)
+```
+
+Docker (`docker compose build` then `docker compose run --rm app pytest -q`):
+```
+111 passed in 399.29s (0:06:39)
+```
+
+All 111 tests, across all ten test files, pass in both environments. The real
+`data/processed/twin.db` was stamped (not migrated -- it already had its tables and data) after
+verifying the identical operation on a backed-up copy first: row counts and actual row content
+(hypothesis text, per-domain embedding lengths) confirmed identical before and after, both on the
+copy and, separately, on the real file once the copy test passed. The Docker image was rebuilt
+after stamping, so the baked-in demo database now carries `alembic_version` along automatically;
+confirmed in three separate container runs (baked-in DB, `docker compose up`'s volume-mounted DB,
+and a genuinely fresh `DATABASE_URL` with no existing file) that all three paths serve correctly --
+the first two as a no-op migration check, the third by actually running the baseline migration and
+creating the schema from scratch.
+
 ## Known Issues / Blockers
 
 - The EMR, wearable, and genomics source datasets have **disjoint patient ID spaces** (Synthea
@@ -916,13 +1042,18 @@ rather than failing on a malformed URL.
 - Event-window segmentation falls back to session start/end when a session has no tags.csv
   entries (most "Final" sessions do); only some "Midterm 1"/"Midterm 2" sessions have real
   button-press-tagged events.
-- No migration tool (no Alembic) -- adding the Phase 9 `emr_summary`/`genomic_summary`/
-  `wearable_summary` columns to `DigitalTwin` required dropping and recreating the real
-  `digital_twins`/`hypotheses` tables by hand (see Phase 9 completed notes above), since
-  `Base.metadata.create_all()` only creates missing tables, never `ALTER`s existing ones. Any
-  future schema change to an already-populated table will hit the same gap; a real migration
-  tool is worth adopting before this demo's database ever holds data worth preserving across a
-  schema change.
+- **Resolved (Phase 12):** this project now uses Alembic for every schema change; a populated
+  SQLite table can be altered via migration (batch mode) rather than needing a manual drop-and-
+  recreate. Historical note, kept for context: adding the Phase 9 `emr_summary`/`genomic_summary`/
+  `wearable_summary` columns to `DigitalTwin` *did* require dropping and recreating the real
+  `digital_twins`/`hypotheses` tables by hand, because `Base.metadata.create_all()` only creates
+  missing tables and never `ALTER`s existing ones -- exactly the gap Phase 12 closes.
+- If you have your own local `data/processed/twin.db` from before Phase 12 (i.e. not the
+  project's own committed baseline, which is already stamped), it needs a one-time
+  `alembic stamp head` before the app's automatic migration-on-startup will treat it correctly --
+  see README.md's Schema migrations section. Running `alembic upgrade head` against it directly
+  instead (without stamping first) will fail with "table already exists," since upgrade tries to
+  create tables from scratch rather than recognizing they're already there with the right shape.
 - Claude's tool-use output can occasionally fail schema validation even under a forced
   `tool_choice` -- observed twice while regenerating Phase 9's hypotheses (`supporting_evidence`
   returned as a single string instead of an array; `source_embedding_ids` missing entirely from
@@ -967,9 +1098,24 @@ rather than failing on a malformed URL.
   worth flagging explicitly before this is ever reachable from anywhere other than localhost/a
   trusted Docker network, since it currently serves patient-level data (synthetic, but still
   structured the way real patient data would be) to any caller that can reach port 8000.
-- Adopt a real migration tool (e.g. Alembic) before this database ever holds data worth
-  preserving across a schema change -- Phase 9 had to drop and recreate two tables by hand (see
-  Known Issues) because none exists yet.
+- **Done (Phase 12).**
+- Next up, per the plan agreed with the user (phase order: query/trace layer, then missing-data
+  detection, then the identity-mapping table, then a real-1000-Genomes-data attempt, then
+  run-from-the-app actions): a structured read-only query/trace layer (new endpoints resolving a
+  value back to its pipeline_version/source_file/audit entry -- no natural-language layer on top,
+  per that discussion); per-pipeline missing-data detection and flagging (`imputed` always
+  `False`, kept out of the Claude prompt, a simulated-gap demo on copied fixtures, not the real
+  5-patient data); a persisted, append-only, audit-logged `patient_id`/`emr_patient_id`/
+  `wearable_subject_id`/`genomic_sample_id`/`mapping_method`/`mapped_by`/`mapped_at` table
+  replacing the current ad hoc positional pairing (`mapping_method="demo-convention"` for the
+  existing pairing, with prominent language that the three public datasets are not the same
+  people); an attempt at real 1000 Genomes data for 5 samples via EBI/NCBI/AWS mirrors and
+  `bcftools` region queries, strictly validating file type before ever treating a download as a
+  VCF, with the current hand-crafted VCF kept as a clearly labeled fallback if every real source
+  fails; and run-from-the-app POST endpoints (pipeline run / twin assembly / hypothesis
+  generation as background jobs with a status endpoint) gated behind an `ENABLE_RUN_ACTIONS` env
+  flag, off by default, bound to localhost only, with every run audit-logged. Authentication
+  stays explicitly out of scope for all of this (documented limitation, no API keys added).
 - Consider adding retry-on-schema-violation to `generate_hypothesis()` (distinct from
   `_call_claude()`'s existing transient-network retry) -- Phase 9 hit two one-off Claude tool-call
   formatting misses that both succeeded on a plain retry (see Known Issues); an automatic bounded
