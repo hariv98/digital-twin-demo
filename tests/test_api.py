@@ -398,6 +398,23 @@ def test_summary_endpoint_returns_200_with_conditions_and_caveats(client, seeded
     assert "Drug metabolism" in data["genetics_summary"]
     assert data["genetics_caveat"] == "This demo uses a small sample genetic file, not a full clinical genetic panel."
     assert data["data_gaps_note"] is not None and "wearable" in data["data_gaps_note"]
+    assert data["sex"] is None and data["current_age_years"] is None  # this fixture passes no demographics
+
+
+def test_summary_endpoint_includes_sex_and_age_never_a_birth_date(client, db_session):
+    assemble_and_store_twin(
+        db_session, patient_id="patient-test", demographics={"sex": "F", "current_age_years": 42},
+        emr_embedding=EMR_EMBEDDING, emr_pipeline_version="emr-v0.1.0", emr_summary=EMR_SUMMARY,
+        genomic_embedding=GENOMIC_EMBEDDING, genomic_pipeline_version="genomics-v0.1.0", genomic_summary=GENOMIC_SUMMARY,
+        wearable_embedding=WEARABLE_EMBEDDING, wearable_pipeline_version="wearable-v0.1.0", wearable_summary=WEARABLE_SUMMARY,
+    )
+
+    response = client.get("/patient/patient-test/summary")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["sex"] == "F"
+    assert data["current_age_years"] == 42
+    assert "birth_date" not in response.text and "date_of_birth" not in response.text
     assert data["advisory_notice"] == "Retrospective, advisory-only research tool -- not for real-time clinical decision-making."
 
 
@@ -818,6 +835,35 @@ def test_ask_endpoint_returns_grounded_answer_with_sources(client, seeded_twin_w
     assert source["domain"] == "emr"
     assert source["text"] == "Fibromyalgia"
     assert source["date_display"]  # a relative/age display string, not just the raw date
+
+
+def test_ask_endpoint_source_includes_sex_and_age_for_a_demographics_citation(client, db_session, mock_qa_client):
+    """Regression test: PatientToolkit.get_demographics()'s evidence has no "text" field of its
+    own -- without _format_source()'s special case, a citation to it would silently come back
+    with an empty source, even though Claude's own answer text already drew on the real value."""
+    assemble_and_store_twin(
+        db_session, patient_id="patient-test", demographics={"sex": "F", "current_age_years": 42},
+        emr_embedding=EMR_EMBEDDING, emr_pipeline_version="emr-v0.1.0", emr_summary=EMR_SUMMARY,
+        genomic_embedding=GENOMIC_EMBEDDING, genomic_pipeline_version="genomics-v0.1.0", genomic_summary=GENOMIC_SUMMARY,
+        wearable_embedding=WEARABLE_EMBEDDING, wearable_pipeline_version="wearable-v0.1.0", wearable_summary=WEARABLE_SUMMARY,
+    )
+    mock_qa_client.messages.create.side_effect = [
+        SimpleNamespace(content=[_tool_use("get_demographics", {})]),
+        SimpleNamespace(
+            content=[
+                _tool_use(
+                    "answer_question",
+                    {"found": True, "answer": "Female, approximately 42.", "citations": ["demographics:patient-test:v1"]},
+                )
+            ]
+        ),
+    ]
+
+    response = client.post("/patient/patient-test/ask", json={"question": "What is this patient's sex and age?"})
+    assert response.status_code == 200
+    source = response.json()["sources"][0]
+    assert source["record_type"] == "demographics"
+    assert "F" in source["text"] and "42" in source["text"]
 
 
 def test_ask_endpoint_returns_the_fixed_message_when_not_found(client, seeded_twin_with_events, mock_qa_client):

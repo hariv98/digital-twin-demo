@@ -256,9 +256,9 @@ python scripts/run_simulated_gap_demo.py
 ```
 
 Its result is written to `data/processed/simulated_gap_demo.json` (gitignored), served read-only
-via `GET /demo/simulated-gaps`, and rendered in the Streamlit UI's "Simulated Gaps Demo" tab
-behind an unmistakable "SIMULATED GAPS - demo only" banner -- never to be confused with a real
-patient's missing-data finding.
+via `GET /demo/simulated-gaps`, and rendered in the Streamlit UI's Advanced tab, under
+"Simulated Gaps Demo", behind an unmistakable "SIMULATED GAPS - demo only" banner -- never to
+be confused with a real patient's missing-data finding.
 
 ### Identity mapping
 
@@ -273,8 +273,10 @@ That pairing is persisted in the `identity_mappings` table (`src/governance/mode
 `IdentityMapping`) -- append-only, audit-logged (`src/governance/identity_mapping.py`'s
 `record_identity_mapping()`), with `mapping_method="demo-convention"` for the current pairing.
 `scripts/seed_identity_mappings.py` writes this project's current pairing down (it does **not**
-generate any new or linked data); `GET /patient/{id}/identity-mapping` and the Streamlit UI's
-Digital Twin tab both surface the current mapping alongside the full disclaimer text, so the
+generate any new or linked data); `GET /patient/{id}/identity-mapping` surfaces the current
+mapping alongside the full disclaimer text over HTTP. In the Streamlit UI, a short note plus
+the disclaimer itself live in the Summary tab's collapsed "About this data" section (the full
+technical mapping fields are also shown, unabridged, in Advanced > Technical Detail), so the
 caveat is never buried in a database table only an operator would think to query.
 
 ## Database

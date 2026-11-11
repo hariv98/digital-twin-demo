@@ -2,16 +2,16 @@
 
 ## Current Phase
 
-Phase 16C -- Clinician-facing redesign: new read endpoints (GET /patient/{id}/summary,
-GET /patient/{id}/timeline)
+Phase 16D -- Clinician-facing redesign: UI redesign (app/main.py rewritten into
+Summary | Ask | Timeline | AI insights (research only) | Advanced)
 
 ## Status
 
 Phase 16 is a new, separately-scoped initiative (clinician-facing UI redesign + per-patient
 "Ask" question answering) building on top of Phases 13-15, broken into five sub-phases (A-E)
-per an explicit plan the user approved before any code was written. Phases 16A-16C are
-complete; 16D-16E (UI redesign, final verification) are not yet started. See this phase's own
-completed notes below for the full writeup, and Next Steps for what 16D-16E will build.
+per an explicit plan the user approved before any code was written. Phases 16A-16D are
+complete; 16E (final verification) is not yet started. See this phase's own completed notes
+below for the full writeup, and Next Steps for what 16E will build.
 
 Starting this phase, the testing workflow also changed per explicit user instruction: slow
 tests (ones that run a real ML pipeline) are now marked `@pytest.mark.slow` and skippable with
@@ -42,7 +42,7 @@ below for the full detail on what got marked and why.
 | 16A | Clinician redesign -- data foundation (refinement) | Complete |
 | 16B | Clinician redesign -- patient Q&A backend (refinement) | Complete |
 | 16C | Clinician redesign -- new read endpoints (refinement) | Complete |
-| 16D | Clinician redesign -- UI redesign (refinement) | Not started |
+| 16D | Clinician redesign -- UI redesign (refinement) | Complete |
 | 16E | Clinician redesign -- final verification (refinement) | Not started |
 
 ## Completed
@@ -1359,6 +1359,80 @@ consistent view of a patient's data.
 - [x] No Docker verification this sub-phase -- deferred to 16E per the new testing workflow
       (no schema change here either, so nothing would have required it anyway).
 
+**Phase 16D -- Clinician-facing redesign, UI redesign**: `app/main.py` rewritten end to end for
+a non-technical clinical reader, replacing the old `Digital Twin | Hypotheses | Audit Log |
+Search | Simulated Gaps Demo` tabs with `Summary | Ask | Timeline | AI insights (research
+only) | Advanced`, backed by 16A-16C's data/endpoints.
+- [x] Found two real gaps in the 16C backend while planning this rewrite, fixed before writing
+      any UI code: `build_patient_summary()`/`PatientSummaryResponse`/
+      `GET /patient/{id}/summary` never actually included `sex`/`current_age_years`, despite
+      being an explicit requirement of the original plan's landing-page spec ("pseudonymous ID
+      plus age and sex") -- fixed by switching `build_patient_summary()` to read
+      `DigitalTwin.demographics` via `get_twin()` (previously only `get_twin_domain()` was used)
+      and adding both fields to the schema/endpoint/function, with new tests. Separately,
+      `_format_source()` (`api/main.py`) silently dropped all content for a `get_demographics()`-
+      sourced citation (that evidence shape has no `text` field of its own) -- fixed with a
+      special-case branch synthesizing `"sex: ..., approximate age: ..."` text for exactly that
+      record type, with a regression test (`test_ask_endpoint_source_includes_sex_and_age_for_a_
+      demographics_citation`).
+- [x] **Summary tab** -- pseudonymous `patient_id` plus age/sex in the header (never a name,
+      never a birth date); conditions and medications each with a plain "started about N years
+      ago" display (via `format_event_date()`, already built in 16A); symptoms; one-line
+      wearable and genetics summaries, each paired with its own fixed caveat text ("not a measure
+      of pain"; the small-sample-genetic-data note). The short `data_gaps_note` (16C) and the
+      identity-mapping disclaimer both moved off the old large `st.warning()` banner into a
+      single collapsed "About this data" expander -- present in the rendered page either way,
+      just not demanding attention by default.
+- [x] **Ask tab** -- three example-question buttons (`st.session_state` + `on_click` callbacks,
+      so clicking one both fills and auto-submits the question) plus a free-text box, both
+      calling `POST /patient/{id}/ask`. Every source in the response is rendered as a numbered,
+      click-to-expand evidence panel (`_render_evidence_detail()`) showing domain, record type,
+      the plain-language date, the de-identified text/excerpt, and any data-quality flag --
+      reused as-is for Timeline (below), since both consume the same `AskSourceResponse` shape.
+      403/404/429/503/other-non-200 each get their own plain-language message rather than a raw
+      status code or stack trace.
+- [x] **Timeline tab** -- every entry from `GET /patient/{id}/timeline`, each as a collapsed,
+      click-to-open evidence panel via the same shared renderer Ask uses, so the "traceback"
+      experience is identical whether a record was reached through Ask or browsed directly.
+- [x] **AI insights (research only) tab** -- the old Hypotheses tab's content, under a
+      research-only label and an explicit "not a diagnosis or a finding about this one patient
+      specifically" warning up top. `_render_hypothesis_sources()` is carried over unchanged in
+      its core guarantee: a cluster-level hypothesis can legitimately cite other cohort members'
+      embeddings (architecture doc Section 4.2 -- a hypothesis describes a subgroup, not one
+      person), so full clinical detail is shown only for the currently selected patient, while
+      every other cited patient still gets its identifying citation line (never hidden, since
+      that's the actual traceability reference), just never that patient's structured content.
+- [x] **Advanced tab** (developer-facing, nested sub-tabs) -- `Technical Detail` (the old
+      Digital Twin tab's full content: pipeline_version/summary/Provenance/embedding-chart per
+      domain, plus the identity-mapping's raw technical fields, not just its disclaimer),
+      `Audit Log`, `Search`, and `Simulated Gaps Demo` -- each carried over with its existing
+      behavior/tests unchanged, just relocated out of the primary clinical navigation per the
+      plan's explicit "collapsed/separate, for developers" requirement.
+- [x] `tests/test_app_ui.py` -- updated for the new tab structure rather than left to rot against
+      the old one: added fake `/patient/{id}/summary` and `/patient/{id}/timeline` responses to
+      the shared test router (both previously absent, since those endpoints didn't exist when
+      this file was first written); renamed/retargeted the identity-mapping-disclaimer test to
+      describe the new "About this data" location; added a Summary-tab plain-language content
+      test (conditions/age-display/genetics-exact-text/wearable-caveat, and a direct assertion
+      that no raw `birthDate`/`birth_date` string ever appears) and an Ask-tab example-question-
+      buttons test. The two existing cross-patient-isolation tests (AI insights never leaking the
+      other patient's clinical content) and the two Simulated Gaps Demo tests needed no behavior
+      changes, only re-verification against the new nested tab location -- confirmed by running
+      them, not just by reasoning that nesting shouldn't matter.
+- [x] Verified every GET path app/main.py's new code calls, and every field it reads off each
+      response, against the real `api/schemas.py`/`api/main.py` and the real summary-builder
+      output shapes (`src/wearable_pipeline/summary.py`, `src/genomics_pipeline/summary.py`,
+      `src/emr_pipeline/summary.py`) by direct inspection before wiring up the Advanced tab's
+      technical-detail renderers -- not just assumed stable from memory of the pre-rewrite file.
+- [x] No live browser click-through this sub-phase: the Chrome browser automation extension
+      was not connected in this environment. Verified instead via the full `tests/test_app_ui.py`
+      suite (which runs the real `app/main.py` script headlessly through Streamlit's own
+      `AppTest` framework against hand-built API responses -- not a mock of the UI layer, the
+      actual script) plus starting both the real API and the real Streamlit server locally and
+      confirming both come up healthy with no exceptions in their logs. A real-browser
+      click-through is still worth doing (see Next Steps / the verification checklist handed to
+      the user for this phase).
+
 ## Test Status
 
 Verified in both environments:
@@ -1787,6 +1861,37 @@ before writing the formal tests -- see this phase's completed notes above for th
 values checked (onset displays, genetics/wearable one-liners, the real wearable data-gap note,
 the 503-entry Timeline for patient-1 including real de-identified placeholder text).
 
+**Phase 16D -- Clinician redesign, UI redesign (2026-11-11)**, 5 new tests in
+`tests/test_app_ui.py` (2 replacing/retargeting a prior test to the new tab location; 3 net new:
+Summary-tab plain-language content, Ask-tab example buttons) plus the two 16D-prep backend bug
+fixes' own tests (counted under 16C's/this phase's totals below):
+
+Local venv, fast subset only (`-m "not slow"`, the dev-loop default):
+```
+215 passed in 21.64s
+```
+
+Local venv, full suite including slow tests (required once before this commit, per the
+testing-workflow change):
+```
+294 passed, 9 warnings in 397.31s (0:06:37)
+```
+
+All 294 tests, across all fourteen test files, pass. No Docker run this sub-phase (deferred to
+16E, per the new testing workflow) and no schema change either. The privacy/no-names/citation-
+whitelist tests ran as part of the full suite above; no separate mid-phase re-run was needed
+this time since no shared evidence/citation code was touched (only `app/main.py`, a pure HTTP
+client of the already-tested API, plus the two small backend fixes noted above, each with its
+own dedicated test).
+
+Also verified outside pytest: started the real FastAPI and Streamlit servers locally
+(`uvicorn api.main:app` / `streamlit run app/main.py`) and confirmed both come up with no
+exceptions in their logs and respond correctly over HTTP (`/health`, `/patients`). A live
+browser click-through was not performed this sub-phase -- the Chrome browser automation
+extension was not connected in this environment -- so the exact-click verification checklist
+handed to the user for this phase is still outstanding on a real browser, though the headless
+`AppTest`-based suite above does exercise the real script end to end.
+
 ## Known Issues / Blockers
 
 - `POST /patient/{id}/ask` (Phase 16B) is the first endpoint in this API that costs real money
@@ -1832,6 +1937,12 @@ the 503-entry Timeline for patient-1 including real de-identified placeholder te
   `GET /patient/{id}/identity-mapping` and shown in the UI -- the limitation itself is unchanged,
   it's just no longer only documented in this file's prose. Per the user's explicit choice, no
   genuinely linked data (synthetic or otherwise) was generated to replace it.
+- Phase 16D's redesigned `app/main.py` has not yet been clicked through in a real browser --
+  the Chrome browser automation extension was not connected in this environment, so
+  verification relied on the headless `AppTest`-based `tests/test_app_ui.py` suite (which does
+  run the real script against real response shapes, just never renders pixels) plus confirming
+  both local servers start cleanly with no exceptions. Do a real click-through (see the
+  verification checklist handed to the user for this phase) before treating 16D as fully done.
 - `orchestrate_twin_for_patient()` re-runs the *entire* wearable and genomics cohort pipelines
   (LSTM training across all subjects; PLINK/SnpEff/gseapy across the whole VCF) on every call
   unless `wearable_profiles`/`genomic_profiles` are passed in from a previous run -- calling it in
@@ -1943,20 +2054,17 @@ the 503-entry Timeline for patient-1 including real de-identified placeholder te
 ## Next Steps
 
 - **In progress: Phase 16 (clinician-facing redesign + per-patient Ask).** 16A (data
-  foundation), 16B (patient Q&A backend), and 16C (new read endpoints) are complete -- see
-  their own completed notes and Test Status above. Remaining, per the approved plan, one
-  sub-phase at a time with a result shown before the next starts:
+  foundation), 16B (patient Q&A backend), 16C (new read endpoints), and 16D (UI redesign) are
+  complete -- see their own completed notes and Test Status above. Remaining, per the approved
+  plan:
   - **Carried over from 16B:** re-run `scripts/run_patient_qa_question_sweep.py` to completion
     (all 5 patients x all 10 questions) once the Anthropic account has credits again -- it ran
-    out partway through patient-4 while verifying this phase (see Known Issues); the bug it
-    was built to catch is already found and fixed, this is just finishing the verification. Not
-    run again in 16C (explicit user instruction: don't run the live sweep unless asked).
-  - **16D -- UI redesign:** tabs become `Summary | Ask | Timeline | AI insights (research
-    only) | Advanced`. Hypotheses moves into AI insights with a research-only label; Audit
-    Log, Search, the Simulated Gaps Demo, and pipeline-version/embedding technical detail move
-    into Advanced; missing-data and identity-mapping disclaimers shrink into a short note plus
-    a collapsed "About this data" section (the identity-mapping *mechanism* from Phase 15 is
-    unchanged, only how prominently its disclaimer is displayed).
+    out partway through patient-4 while verifying that phase (see Known Issues); the bug it was
+    built to catch is already found and fixed, this is just finishing the verification. Not run
+    again in 16C or 16D (explicit user instruction: don't run the live sweep unless asked).
+  - **Carried over from 16D:** a real browser click-through of the redesigned UI -- not done
+    this sub-phase since the Chrome browser automation extension wasn't connected (see Known
+    Issues). The verification checklist handed to the user for 16D covers exactly this.
   - **16E -- final verification:** full suite green, Docker 3-scenario check, PROGRESS.md +
     README updates, commit.
 - Swap the hand-crafted `data/raw/genomics/5patients_test.vcf.gz` for a real 1000 Genomes subset

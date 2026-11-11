@@ -184,6 +184,8 @@ def get_patient_summary(patient_id: str, db: Session = Depends(get_db)):
     return PatientSummaryResponse(
         patient_id=summary["patient_id"],
         version=summary["version"],
+        sex=summary["sex"],
+        current_age_years=summary["current_age_years"],
         conditions=[PatientConditionResponse(**c) for c in summary["conditions"]],
         medications=[PatientMedicationResponse(**m) for m in summary["medications"]],
         symptoms=summary["symptoms"],
@@ -408,11 +410,19 @@ def get_qa_client() -> anthropic.Anthropic:
 def _format_source(source: dict) -> AskSourceResponse:
     date = source.get("date")
     age = source.get("age_at_event_years")
+    text = source.get("text")
+    if text is None and source.get("record_type") == "demographics":
+        # PatientToolkit.get_demographics()'s evidence shape has no "text" field of its own --
+        # without this, a citation to it would silently lose its actual content (sex/age) here,
+        # even though Claude's own answer text already drew on it correctly from the tool
+        # result it saw directly. Found while building the evidence panel UI, which is exactly
+        # where this would otherwise show up as an empty, uninformative source.
+        text = f"sex: {source.get('sex')}, approximate age: {source.get('current_age_years')}"
     return AskSourceResponse(
         evidence_id=source["evidence_id"],
         domain=source["domain"],
         record_type=source.get("record_type"),
-        text=source.get("text"),
+        text=text,
         date=date,
         date_display=format_event_date(date, age) if date else None,
         age_at_event_years=age,

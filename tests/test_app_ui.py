@@ -84,6 +84,37 @@ def _identity_mapping_response(patient_id: str) -> dict:
     }
 
 
+def _summary_response(patient_id: str, diagnosis_marker: str) -> dict:
+    return {
+        "patient_id": patient_id,
+        "version": 1,
+        "sex": "F",
+        "current_age_years": 42,
+        "conditions": [
+            {
+                "text": diagnosis_marker,
+                "date": "2020-01-01",
+                "date_display": "age 36 (about 6 years ago)",
+                "evidence_id": f"{patient_id}:condition:1",
+            }
+        ],
+        "medications": [],
+        "symptoms": [],
+        "wearable_summary": "No notable wearable activity/stress signal.",
+        "wearable_caveat": "This is an activity/stress estimate, not a measure of pain.",
+        "genetics_summary": "No notable findings in the genetic data available.",
+        "genetics_caveat": "This demo uses a small sample genetic file.",
+        "data_gaps_note": None,
+        "advisory_notice": (
+            "Retrospective, advisory-only research tool -- not for real-time clinical decision-making."
+        ),
+    }
+
+
+def _timeline_response(patient_id: str) -> dict:
+    return {"patient_id": patient_id, "entries": []}
+
+
 def _trace_response(patient_id: str, domain: str) -> dict:
     return {
         "patient_id": patient_id,
@@ -167,6 +198,10 @@ def _route(path: str, selected_patient_id: str) -> MagicMock:
             return _fake_response(200, {"patient_id": patient_id, "audit_log": []})
         if path == f"/patient/{patient_id}/identity-mapping":
             return _fake_response(200, _identity_mapping_response(patient_id))
+        if path == f"/patient/{patient_id}/summary":
+            return _fake_response(200, _summary_response(patient_id, marker))
+        if path == f"/patient/{patient_id}/timeline":
+            return _fake_response(200, _timeline_response(patient_id))
         for domain in ("emr", "genomic", "wearable"):
             if path == f"/patient/{patient_id}/trace/{domain}":
                 return _fake_response(200, _trace_response(patient_id, domain))
@@ -217,7 +252,7 @@ def _all_rendered_text(at: AppTest) -> str:
 
 
 def test_selecting_a_patient_never_renders_another_patients_clinical_data(run_app_as):
-    """The actual regression this test guards: viewing patient-A's Hypotheses tab must show
+    """The actual regression this test guards: viewing patient-A's "AI insights" tab must show
     patient-A's own cited diagnosis, but never patient-B's -- even though the hypothesis itself
     legitimately cites both patients' embeddings (a cluster-level hypothesis describes a
     subgroup, not one person) and the API's own /hypothesis/{id}/sources response (by design,
@@ -243,12 +278,34 @@ def test_selecting_the_other_patient_shows_their_data_not_the_firsts(run_app_as)
     assert PATIENT_A in text  # still cited, still not shown in clinical detail
 
 
-def test_digital_twin_tab_shows_the_identity_mapping_disclaimer_prominently(run_app_as):
+def test_summary_tab_about_this_data_section_includes_the_identity_mapping_disclaimer(run_app_as):
+    """The full identity-mapping disclaimer moved off the old large warning banner and into the
+    Summary tab's collapsed "About this data" section (it's still present in the rendered
+    element tree even while the expander is collapsed -- Streamlit renders both states
+    server-side, only the visibility is client-side). It still also appears, unabridged, in
+    Advanced > Technical Detail for developers."""
     at = run_app_as(PATIENT_A)
     text = _all_rendered_text(at)
 
     assert "demo-convention" in text
     assert IDENTITY_MAPPING_DISCLAIMER_MARKER in text
+
+
+def test_summary_tab_shows_plain_language_conditions_sex_and_age_never_a_birth_date(run_app_as):
+    at = run_app_as(PATIENT_A)
+    text = _all_rendered_text(at)
+
+    assert A_DIAGNOSIS_MARKER in text
+    assert "about 6 years ago" in text
+    assert "No notable findings in the genetic data available" in text
+    assert "not a measure of pain" in text
+    assert "birthDate" not in text and "birth_date" not in text
+
+
+def test_ask_tab_shows_example_question_buttons(run_app_as):
+    at = run_app_as(PATIENT_A)
+    button_labels = {b.label for tab in at.tabs for b in tab.button}
+    assert "What conditions does this patient have?" in button_labels
 
 
 # ---------------------------------------------------------------------------

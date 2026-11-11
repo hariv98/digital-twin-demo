@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from src.digital_twin.clinical_evidence import get_clean_clinical_events, get_clinical_events, get_clinical_notes
 from src.digital_twin.models import ClinicalEventRecord, ClinicalNoteRecord
-from src.digital_twin.retrieval import DOMAINS, get_twin_domain
+from src.digital_twin.retrieval import DOMAINS, get_twin, get_twin_domain
 from src.governance.time_display import format_event_date
 
 GENETICS_NO_SIGNAL_TEXT = "No notable findings in the genetic data available."
@@ -110,14 +110,19 @@ def summarize_data_gaps(db: Session, patient_id: str, version: int | None = None
 
 def build_patient_summary(db: Session, patient_id: str, version: int | None = None) -> dict | None:
     """The full plain-language Summary card payload, or None if no twin has been assembled for
-    this patient yet."""
-    twin_domain = get_twin_domain(db, patient_id, "emr", version)
-    if twin_domain is None:
+    this patient yet. `sex`/`current_age_years` come straight from `DigitalTwin.demographics`
+    (src/emr_pipeline/demographics_summary.py) -- never a date of birth, which this project
+    never persists anywhere (see that module's own docstring)."""
+    twin = get_twin(db, patient_id, version)
+    if twin is None:
         return None
+    demographics = twin.demographics or {}
 
     return {
         "patient_id": patient_id,
-        "version": twin_domain["version"],
+        "version": twin.version,
+        "sex": demographics.get("sex"),
+        "current_age_years": demographics.get("current_age_years"),
         "conditions": summarize_conditions(db, patient_id, version),
         "medications": summarize_medications(db, patient_id, version),
         "symptoms": summarize_symptoms(db, patient_id, version),

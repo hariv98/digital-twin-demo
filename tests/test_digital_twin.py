@@ -580,6 +580,20 @@ def test_summarize_data_gaps_returns_none_when_nothing_flagged(db):
     assert summarize_data_gaps(db, PATIENT_ID) is None
 
 
+def test_build_patient_summary_includes_sex_and_age(db):
+    assemble_and_store_twin(
+        db, patient_id=PATIENT_ID, demographics={"sex": "M", "current_age_years": 65},
+        emr_embedding=np.array([1.0]), emr_pipeline_version="emr-v0.1.0", emr_summary=EMR_SUMMARY_V1,
+        genomic_embedding=np.array([1.0]), genomic_pipeline_version="genomics-v0.1.0", genomic_summary=GENOMIC_SUMMARY_V1,
+        wearable_embedding=np.array([1.0]), wearable_pipeline_version="wearable-v0.1.0", wearable_summary=WEARABLE_SUMMARY_V1,
+    )
+
+    summary = build_patient_summary(db, PATIENT_ID)
+
+    assert summary["sex"] == "M"
+    assert summary["current_age_years"] == 65
+
+
 def test_build_patient_summary_returns_none_for_unknown_patient(db):
     assert build_patient_summary(db, "no-such-patient") is None
 

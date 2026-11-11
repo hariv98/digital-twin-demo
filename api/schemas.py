@@ -261,15 +261,17 @@ class PatientMedicationResponse(BaseModel):
 
 class PatientSummaryResponse(BaseModel):
     """GET /patient/{id}/summary -- the plain-language landing-page card
-    (src.digital_twin.patient_summary.build_patient_summary()): current conditions with onset,
-    current medications, symptoms, one-line wearable/genetics summaries (each paired with its
-    own caveat -- "not a pain measure" for wearable, the small-sample-data note for genetics),
-    a short data-gaps note (None if nothing is flagged), and the fixed advisory-only notice.
-    Never a patient name -- only `patient_id` (already pseudonymous) plus whatever
-    GET /patient/{id}/... endpoints already expose about sex/age."""
+    (src.digital_twin.patient_summary.build_patient_summary()): `patient_id` (already
+    pseudonymous) plus `sex`/`current_age_years` -- never a name, never a date of birth --
+    current conditions with onset, current medications, symptoms, one-line wearable/genetics
+    summaries (each paired with its own caveat -- "not a pain measure" for wearable, the
+    small-sample-data note for genetics), a short data-gaps note (None if nothing is flagged),
+    and the fixed advisory-only notice."""
 
     patient_id: str
     version: int
+    sex: str | None
+    current_age_years: int | None
     conditions: list[PatientConditionResponse]
     medications: list[PatientMedicationResponse]
     symptoms: list[str]
