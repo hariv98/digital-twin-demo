@@ -55,15 +55,21 @@ def test_orchestrate_twin_for_patient_end_to_end(db):
     # Labeled clinical summary, not just the opaque vector -- this patient has real diagnoses.
     assert twin.emr_summary["diagnoses"] or twin.emr_summary["medications"]
     assert set(twin.emr_summary.keys()) == {"diagnoses", "medications", "symptoms"}
+    # Recorded so a trace query can find the actual EMR/wearable/genomics pipeline run that
+    # produced this domain -- those pipelines log their own audit entries under this raw
+    # source ID, not under the twin's own patient_id (see src/governance/retrieval.py).
+    assert twin.emr_source_id == EMR_PATIENT_ID
 
     assert twin.wearable_pipeline_version == WEARABLE_PIPELINE_VERSION
     assert len(twin.wearable_embedding) == WEARABLE_EMBEDDING_DIM
     assert twin.wearable_summary["interpretation"]
     assert twin.wearable_summary["num_windows"] > 0
+    assert twin.wearable_source_id == WEARABLE_SUBJECT_ID
 
     assert twin.genomic_pipeline_version == GENOMICS_PIPELINE_VERSION
     assert len(twin.genomic_embedding) > 0
     assert twin.genomic_summary["pathway_scores"]  # named, not just anonymous vector positions
+    assert twin.genomic_source_id == GENOMIC_SAMPLE_ID
 
     # Round-trip through storage/retrieval, not just the in-memory object returned above.
     fetched = get_twin(db, "patient-1")
@@ -74,3 +80,6 @@ def test_orchestrate_twin_for_patient_end_to_end(db):
     assert fetched.emr_summary == twin.emr_summary
     assert fetched.wearable_summary == twin.wearable_summary
     assert fetched.genomic_summary == twin.genomic_summary
+    assert fetched.emr_source_id == EMR_PATIENT_ID
+    assert fetched.wearable_source_id == WEARABLE_SUBJECT_ID
+    assert fetched.genomic_source_id == GENOMIC_SAMPLE_ID

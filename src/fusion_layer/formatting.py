@@ -25,6 +25,24 @@ def embedding_id(patient_id: str, version: int, domain: str) -> str:
     return f"{patient_id}:v{version}:{domain}"
 
 
+def parse_embedding_id(eid: str) -> tuple[str, int, str] | None:
+    """The inverse of embedding_id(): "patient-1:v1:emr" -> ("patient-1", 1, "emr"). Returns
+    None (never raises) for anything that doesn't parse cleanly -- a citation-resolution caller
+    (src.fusion_layer.retrieval.get_hypothesis_sources()) treats that the same way as "this ID
+    doesn't resolve to a real stored embedding" rather than crashing on a malformed reference."""
+    parts = eid.split(":")
+    if len(parts) != 3 or not parts[1].startswith("v"):
+        return None
+    patient_id, version_part, domain = parts
+    if domain not in DOMAINS:
+        return None
+    try:
+        version = int(version_part[1:])
+    except ValueError:
+        return None
+    return patient_id, version, domain
+
+
 def _format_emr_summary(summary: dict) -> str:
     parts = []
     for key, label in (("diagnoses", "diagnoses"), ("medications", "medications"), ("symptoms", "symptoms")):

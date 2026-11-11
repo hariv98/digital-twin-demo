@@ -11,7 +11,7 @@ from sqlalchemy.orm import sessionmaker
 from src.db.base import Base
 from src.digital_twin.assembly import assemble_and_store_twin
 from src.fusion_layer.clustering import cluster_twins
-from src.fusion_layer.formatting import embedding_id, format_cluster_summary, format_patient_summary
+from src.fusion_layer.formatting import embedding_id, format_cluster_summary, format_patient_summary, parse_embedding_id
 from src.fusion_layer.models import Hypothesis
 from src.fusion_layer.reasoning import (
     HYPOTHESIS_JSON_SCHEMA,
@@ -20,6 +20,7 @@ from src.fusion_layer.reasoning import (
     generate_hypothesis,
     store_hypothesis,
 )
+from src.fusion_layer.retrieval import get_hypothesis_sources
 from src.fusion_layer.vector_store import get_chroma_client, query_similar, upsert_twin_embeddings
 
 
@@ -348,3 +349,76 @@ def test_generate_and_store_hypothesis_end_to_end_with_mocked_api(db):
     all_rows = db.query(Hypothesis).all()
     assert len(all_rows) == 1
     assert all(len(h.source_embedding_ids) >= 1 for h in all_rows)
+
+
+# ---------------------------------------------------------------------------
+# formatting.py -- parse_embedding_id(), the inverse of embedding_id()
+# ---------------------------------------------------------------------------
+
+
+def test_parse_embedding_id_round_trips_with_embedding_id():
+    eid = embedding_id("patient-1", 3, "genomic")
+    assert parse_embedding_id(eid) == ("patient-1", 3, "genomic")
+
+
+@pytest.mark.parametrize(
+    "eid",
+    [
+        "patient-1:v1",  # too few parts
+        "patient-1:v1:emr:extra",  # too many parts
+        "patient-1:1:emr",  # missing the "v" prefix
+        "patient-1:vX:emr",  # non-integer version
+        "patient-1:v1:not_a_real_domain",  # unknown domain
+        "",
+    ],
+)
+def test_parse_embedding_id_returns_none_rather_than_raising_for_malformed_input(eid):
+    assert parse_embedding_id(eid) is None
+
+
+# ---------------------------------------------------------------------------
+# retrieval.py -- get_hypothesis_sources(): resolves a hypothesis's source_embedding_ids into
+# the real stored domain data each one names (the traceability guarantee, made queryable).
+# ---------------------------------------------------------------------------
+
+
+def test_get_hypothesis_sources_resolves_every_source_embedding_id(db):
+    twin = _make_twin(db, "patient-1", 1.0, 2.0, 3.0, EMR_SUMMARY_A, GENOMIC_SUMMARY_A, WEARABLE_SUMMARY_A)
+    candidate_ids = [embedding_id("patient-1", 1, "emr"), embedding_id("patient-1", 1, "genomic")]
+    hypothesis_payload = {**VALID_HYPOTHESIS, "source_embedding_ids": candidate_ids}
+    row = store_hypothesis(db, hypothesis_payload, model="claude-sonnet-5")
+
+    result = get_hypothesis_sources(db, row.id)
+
+    assert result["hypothesis"].id == row.id
+    assert result["unresolved"] == []
+    assert len(result["resolved"]) == 2
+    resolved_by_domain = {source["domain"]: source for source in result["resolved"]}
+    assert resolved_by_domain["emr"]["patient_id"] == "patient-1"
+    assert resolved_by_domain["emr"]["version"] == 1
+    assert resolved_by_domain["emr"]["summary"] == EMR_SUMMARY_A
+    assert resolved_by_domain["emr"]["embedding_id"] == embedding_id("patient-1", 1, "emr")
+    assert resolved_by_domain["genomic"]["summary"] == GENOMIC_SUMMARY_A
+    assert twin.patient_id == "patient-1"  # sanity: the twin this test resolves against
+
+
+def test_get_hypothesis_sources_returns_none_for_unknown_hypothesis_id(db):
+    assert get_hypothesis_sources(db, 999999) is None
+
+
+def test_get_hypothesis_sources_treats_a_malformed_or_nonexistent_id_as_unresolved(db):
+    """This whitelist guarantee -- reasoning.generate_hypothesis() rejects any
+    source_embedding_id outside its real candidate list before a hypothesis is ever stored --
+    means `unresolved` should always be empty in practice. This test exercises the resolver's
+    own defensive handling directly (bypassing that whitelist via store_hypothesis(), which
+    doesn't enforce it), confirming a bad reference is reported, not a crash."""
+    hypothesis_payload = {
+        **VALID_HYPOTHESIS,
+        "source_embedding_ids": ["not:a:real:embedding:id", "patient-999:v1:emr"],
+    }
+    row = store_hypothesis(db, hypothesis_payload, model="claude-sonnet-5")
+
+    result = get_hypothesis_sources(db, row.id)
+
+    assert result["resolved"] == []
+    assert set(result["unresolved"]) == {"not:a:real:embedding:id", "patient-999:v1:emr"}

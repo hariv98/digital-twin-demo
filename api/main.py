@@ -10,11 +10,26 @@ from fastapi import Depends, FastAPI, HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from api.schemas import DomainEmbedding, DomainResponse, FullTwinResponse, HypothesesResponse, PatientsResponse
+from api.schemas import (
+    AuditLogEntryResponse,
+    AuditLogResponse,
+    DomainEmbedding,
+    DomainResponse,
+    DomainTraceResponse,
+    FullTwinResponse,
+    HypothesesResponse,
+    HypothesisResponse,
+    HypothesisSourcesResponse,
+    PatientsResponse,
+    SearchResponse,
+)
 from src.db.migrate import run_migrations_to_head
 from src.db.session import engine, get_db
-from src.digital_twin.retrieval import DOMAINS, get_twin, get_twin_domain, list_patient_ids
-from src.fusion_layer.retrieval import get_hypotheses_for_patient
+from src.digital_twin.retrieval import DOMAINS, get_twin, get_twin_domain, list_patient_ids, search_twins
+from src.fusion_layer.formatting import embedding_id
+from src.fusion_layer.retrieval import get_hypotheses_for_patient, get_hypothesis_sources
+from src.governance.retrieval import PIPELINE_STAGE_BY_DOMAIN, get_audit_log_entries, get_audit_log_entries_for_stage
+from src.governance.time_display import relative_time
 
 
 @asynccontextmanager
@@ -56,18 +71,24 @@ def get_full_twin(patient_id: str, db: Session = Depends(get_db)):
         patient_id=twin.patient_id,
         version=twin.version,
         created_at=twin.created_at,
+        created_at_relative=relative_time(twin.created_at),
         emr=DomainEmbedding(
-            pipeline_version=twin.emr_pipeline_version, embedding=twin.emr_embedding, summary=twin.emr_summary or {}
+            pipeline_version=twin.emr_pipeline_version,
+            embedding=twin.emr_embedding,
+            summary=twin.emr_summary or {},
+            source_id=twin.emr_source_id,
         ),
         genomic=DomainEmbedding(
             pipeline_version=twin.genomic_pipeline_version,
             embedding=twin.genomic_embedding,
             summary=twin.genomic_summary or {},
+            source_id=twin.genomic_source_id,
         ),
         wearable=DomainEmbedding(
             pipeline_version=twin.wearable_pipeline_version,
             embedding=twin.wearable_embedding,
             summary=twin.wearable_summary or {},
+            source_id=twin.wearable_source_id,
         ),
     )
 
@@ -104,4 +125,149 @@ def get_hypotheses(patient_id: str, db: Session = Depends(get_db)):
     produced it) included. An empty list is a valid 200, not a 404 -- a patient having no
     hypotheses yet isn't an error."""
     hypotheses = get_hypotheses_for_patient(db, patient_id)
-    return HypothesesResponse(patient_id=patient_id, hypotheses=hypotheses)
+    return HypothesesResponse(
+        patient_id=patient_id,
+        hypotheses=[
+            HypothesisResponse(
+                id=h.id,
+                created_at=h.created_at,
+                created_at_relative=relative_time(h.created_at),
+                model=h.model,
+                subgroup_trait=h.subgroup_trait,
+                supporting_evidence=h.supporting_evidence,
+                confidence=h.confidence,
+                source_embedding_ids=h.source_embedding_ids,
+            )
+            for h in hypotheses
+        ],
+    )
+
+
+def _audit_entries(rows) -> list[AuditLogEntryResponse]:
+    return [
+        AuditLogEntryResponse(
+            id=row.id,
+            timestamp=row.timestamp,
+            timestamp_relative=relative_time(row.timestamp),
+            patient_id=row.patient_id,
+            pipeline_stage=row.pipeline_stage,
+            action=row.action,
+            source_file=row.source_file,
+            pipeline_version=row.pipeline_version,
+        )
+        for row in rows
+    ]
+
+
+@app.get("/patient/{patient_id}/audit-log", response_model=AuditLogResponse)
+def get_patient_audit_log(patient_id: str, db: Session = Depends(get_db)):
+    """Every audit row for this patient -- the "post hoc review" record the architecture doc's
+    governance section calls for. An empty list is a valid 200, not a 404 -- same convention as
+    /hypotheses.
+
+    Merges two kinds of rows, since they're logged under two different ID conventions: rows
+    logged directly under this twin's own patient_id (digital_twin_assembly, fusion_layer --
+    the stages that always know the twin's unified identity), plus, for each domain whose
+    source_id the *latest* twin version recorded, that domain's own pipeline-run rows (logged
+    under the raw EMR/genomics/wearable source ID, not under patient_id -- see
+    src/governance/retrieval.py's module docstring for why). A domain with no recorded
+    source_id (a twin assembled before that was tracked) simply contributes nothing here, same
+    as /trace/{domain} below.
+    """
+    rows = list(get_audit_log_entries(db, patient_id))
+
+    twin = get_twin(db, patient_id)
+    if twin is not None:
+        for domain in DOMAINS:
+            source_id = getattr(twin, f"{domain}_source_id")
+            if source_id:
+                rows.extend(get_audit_log_entries_for_stage(db, source_id, PIPELINE_STAGE_BY_DOMAIN[domain]))
+
+    rows = sorted({row.id: row for row in rows}.values(), key=lambda row: row.timestamp, reverse=True)
+    return AuditLogResponse(patient_id=patient_id, audit_log=_audit_entries(rows))
+
+
+@app.get("/patient/{patient_id}/trace/{domain}", response_model=DomainTraceResponse)
+def trace_patient_domain(patient_id: str, domain: str, db: Session = Depends(get_db)):
+    """The actual "where did this come from" answer for one domain: its summary + embedding_id
+    + pipeline_version + source_id (same data /patient/{id}/{domain} already returns), joined
+    with the audit-log rows for that specific domain's own pipeline runs -- source_file and
+    when it ran, not just which pipeline_version produced it. Looked up via the domain's
+    recorded source_id (the raw EMR/genomics/wearable ID that pipeline's own audit rows are
+    logged under), not this patient's own patient_id -- see src/governance/retrieval.py's
+    module docstring for why those are different IDs. `audit_log` comes back empty, not an
+    error, when source_id is None (a twin assembled before it was tracked)."""
+    if domain not in DOMAINS:
+        raise HTTPException(status_code=400, detail=f"Unknown domain {domain!r}, expected one of {DOMAINS}")
+
+    result = get_twin_domain(db, patient_id, domain)
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"No digital twin found for patient_id={patient_id!r}")
+
+    source_id = result["source_id"]
+    audit_rows = get_audit_log_entries_for_stage(db, source_id, PIPELINE_STAGE_BY_DOMAIN[domain]) if source_id else []
+    return DomainTraceResponse(
+        patient_id=result["patient_id"],
+        version=result["version"],
+        domain=result["domain"],
+        pipeline_version=result["pipeline_version"],
+        embedding_id=embedding_id(result["patient_id"], result["version"], domain),
+        summary=result["summary"],
+        source_id=source_id,
+        audit_log=_audit_entries(audit_rows),
+    )
+
+
+@app.get("/hypothesis/{hypothesis_id}/sources", response_model=HypothesisSourcesResponse)
+def get_hypothesis_sources_endpoint(hypothesis_id: int, db: Session = Depends(get_db)):
+    """Resolves a hypothesis's source_embedding_ids into the real domain data each one names --
+    the "traceability layer" guarantee (architecture doc Section 5) made directly queryable,
+    instead of leaving a client to reconstruct it from opaque ID strings. `unresolved` should
+    always be empty in practice (see get_hypothesis_sources()'s own docstring for why)."""
+    result = get_hypothesis_sources(db, hypothesis_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"No hypothesis found with id={hypothesis_id!r}")
+
+    hypothesis = result["hypothesis"]
+    return HypothesisSourcesResponse(
+        hypothesis_id=hypothesis.id,
+        subgroup_trait=hypothesis.subgroup_trait,
+        confidence=hypothesis.confidence,
+        created_at=hypothesis.created_at,
+        created_at_relative=relative_time(hypothesis.created_at),
+        sources=result["resolved"],
+        unresolved=result["unresolved"],
+    )
+
+
+@app.get("/patients/search", response_model=SearchResponse)
+def search_patients(
+    domain: str,
+    field: str,
+    contains: str | None = None,
+    equals: str | None = None,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    key: str | None = None,
+    db: Session = Depends(get_db),
+):
+    """A narrow, whitelisted field search across the latest version of every stored twin -- not
+    a general query language. See src.digital_twin.retrieval's SEARCHABLE_* constants for
+    exactly which (domain, field) combinations are searchable; an unrecognized one, a missing
+    operator, or an operator that doesn't fit the field's type all come back as 400s with a
+    clear message rather than silently matching nothing."""
+    try:
+        matches = search_twins(
+            db,
+            domain=domain,
+            field=field,
+            contains=contains,
+            equals=equals,
+            min_value=min_value,
+            max_value=max_value,
+            key=key,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return SearchResponse(domain=domain, field=field, matches=matches)

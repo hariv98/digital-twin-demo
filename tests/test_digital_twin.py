@@ -5,7 +5,7 @@ from sqlalchemy.orm import sessionmaker
 
 from src.db.base import Base
 from src.digital_twin.assembly import assemble_and_store_twin
-from src.digital_twin.retrieval import get_twin, get_twin_domain
+from src.digital_twin.retrieval import get_twin, get_twin_domain, search_twins
 
 
 @pytest.fixture
@@ -130,7 +130,16 @@ def test_domain_filtered_retrieval_returns_only_requested_domain(db):
     assert genomic_only["summary"] == GENOMIC_SUMMARY_V1
     assert "emr_embedding" not in genomic_only
     assert "wearable_embedding" not in genomic_only
-    assert set(genomic_only.keys()) == {"patient_id", "version", "domain", "pipeline_version", "embedding", "summary"}
+    assert set(genomic_only.keys()) == {
+        "patient_id",
+        "version",
+        "domain",
+        "pipeline_version",
+        "embedding",
+        "summary",
+        "source_id",
+    }
+    assert genomic_only["source_id"] is None  # _twin_v1() doesn't pass one
 
     emr_only = get_twin_domain(db, PATIENT_ID, "emr")
     assert emr_only["embedding"] == [1.0, 2.0, 3.0]
@@ -143,6 +152,29 @@ def test_domain_filtered_retrieval_returns_only_requested_domain(db):
     assert wearable_only["summary"] == WEARABLE_SUMMARY_V1
 
 
+def test_domain_filtered_retrieval_includes_source_id_when_recorded(db):
+    assemble_and_store_twin(
+        db,
+        patient_id=PATIENT_ID,
+        emr_embedding=np.array([1.0, 2.0, 3.0]),
+        emr_pipeline_version="emr-v0.1.0",
+        emr_summary=EMR_SUMMARY_V1,
+        emr_source_id="synthea-uuid-123",
+        genomic_embedding=np.array([4.0, 5.0]),
+        genomic_pipeline_version="genomics-v0.1.0",
+        genomic_summary=GENOMIC_SUMMARY_V1,
+        genomic_source_id="HG00096",
+        wearable_embedding=np.array([6.0, 7.0, 8.0, 9.0]),
+        wearable_pipeline_version="wearable-v0.1.0",
+        wearable_summary=WEARABLE_SUMMARY_V1,
+        wearable_source_id="S1",
+    )
+
+    assert get_twin_domain(db, PATIENT_ID, "emr")["source_id"] == "synthea-uuid-123"
+    assert get_twin_domain(db, PATIENT_ID, "genomic")["source_id"] == "HG00096"
+    assert get_twin_domain(db, PATIENT_ID, "wearable")["source_id"] == "S1"
+
+
 def test_domain_filtered_retrieval_rejects_unknown_domain(db):
     _twin_v1(db)
     with pytest.raises(ValueError):
@@ -152,3 +184,127 @@ def test_domain_filtered_retrieval_rejects_unknown_domain(db):
 def test_get_twin_returns_none_for_unknown_patient(db):
     assert get_twin(db, "no-such-patient") is None
     assert get_twin_domain(db, "no-such-patient", "emr") is None
+
+
+# ---------------------------------------------------------------------------
+# search_twins() -- a narrow, whitelisted field search across the latest version of every
+# stored twin (api/main.py's GET /patients/search is built directly on this).
+# ---------------------------------------------------------------------------
+
+
+SEARCH_PATIENT_B = "patient-002"
+EMR_SUMMARY_B = {"diagnoses": ["Essential hypertension"], "medications": ["Lisinopril"], "symptoms": []}
+GENOMIC_SUMMARY_B = {"pathway_scores": {"Drug metabolism": 0.2}, "ancestry_pcs": [0.0, 0.0]}
+WEARABLE_SUMMARY_B = {
+    "mean_activation_score": 0.1,
+    "max_activation_score": 0.2,
+    "num_windows": 2,
+    "interpretation": "low autonomic/stress activation",
+}
+
+
+def _twin_b(db):
+    return assemble_and_store_twin(
+        db,
+        patient_id=SEARCH_PATIENT_B,
+        emr_embedding=np.array([1.0]),
+        emr_pipeline_version="emr-v0.1.0",
+        emr_summary=EMR_SUMMARY_B,
+        genomic_embedding=np.array([1.0]),
+        genomic_pipeline_version="genomics-v0.1.0",
+        genomic_summary=GENOMIC_SUMMARY_B,
+        wearable_embedding=np.array([1.0]),
+        wearable_pipeline_version="wearable-v0.1.0",
+        wearable_summary=WEARABLE_SUMMARY_B,
+    )
+
+
+def test_search_twins_string_list_field_contains_matches_only_the_right_patient(db):
+    _twin_v1(db)
+    _twin_b(db)
+
+    matches = search_twins(db, "emr", "diagnoses", contains="Fibromyalgia")
+    assert matches == [{"patient_id": PATIENT_ID, "version": 1, "matched_value": "Fibromyalgia"}]
+
+
+def test_search_twins_string_scalar_field_contains_is_case_insensitive(db):
+    _twin_v1(db)
+    _twin_b(db)
+
+    matches = search_twins(db, "wearable", "interpretation", contains="MODERATE")
+    assert [m["patient_id"] for m in matches] == [PATIENT_ID]
+
+
+def test_search_twins_numeric_scalar_field_min_value(db):
+    _twin_v1(db)
+    _twin_b(db)
+
+    matches = search_twins(db, "wearable", "mean_activation_score", min_value=0.3)
+    assert [m["patient_id"] for m in matches] == [PATIENT_ID]
+    assert matches[0]["matched_value"] == 0.42
+
+
+def test_search_twins_numeric_scalar_field_equals_coerces_string(db):
+    _twin_v1(db)
+    matches = search_twins(db, "wearable", "num_windows", equals="3")
+    assert [m["patient_id"] for m in matches] == [PATIENT_ID]
+
+
+def test_search_twins_keyed_numeric_field_requires_and_uses_key(db):
+    _twin_v1(db)
+    _twin_b(db)
+
+    matches = search_twins(db, "genomic", "pathway_scores", key="Drug metabolism", min_value=1.0)
+    assert [m["patient_id"] for m in matches] == [PATIENT_ID]
+    assert matches[0]["matched_value"] == 1.5
+
+
+def test_search_twins_keyed_numeric_field_without_key_raises(db):
+    _twin_v1(db)
+    with pytest.raises(ValueError, match="requires `key`"):
+        search_twins(db, "genomic", "pathway_scores", min_value=1.0)
+
+
+def test_search_twins_only_searches_latest_version(db):
+    _twin_v1(db)
+    assemble_and_store_twin(
+        db,
+        patient_id=PATIENT_ID,
+        emr_embedding=np.array([1.0]),
+        emr_pipeline_version="emr-v0.2.0",
+        emr_summary={"diagnoses": ["Essential hypertension"], "medications": [], "symptoms": []},
+        genomic_embedding=np.array([1.0]),
+        genomic_pipeline_version="genomics-v0.1.0",
+        genomic_summary=GENOMIC_SUMMARY_V1,
+        wearable_embedding=np.array([1.0]),
+        wearable_pipeline_version="wearable-v0.1.0",
+        wearable_summary=WEARABLE_SUMMARY_V1,
+    )
+
+    assert search_twins(db, "emr", "diagnoses", contains="Fibromyalgia") == []
+    matches = search_twins(db, "emr", "diagnoses", contains="Essential hypertension")
+    assert matches == [{"patient_id": PATIENT_ID, "version": 2, "matched_value": "Essential hypertension"}]
+
+
+def test_search_twins_rejects_unknown_domain_field_combination(db):
+    _twin_v1(db)
+    with pytest.raises(ValueError, match="Unknown"):
+        search_twins(db, "emr", "not_a_real_field", contains="x")
+
+
+def test_search_twins_requires_at_least_one_operator(db):
+    _twin_v1(db)
+    with pytest.raises(ValueError, match="At least one of"):
+        search_twins(db, "emr", "diagnoses")
+
+
+def test_search_twins_rejects_min_max_against_a_string_field(db):
+    _twin_v1(db)
+    with pytest.raises(ValueError, match="text field"):
+        search_twins(db, "emr", "diagnoses", min_value=1.0)
+
+
+def test_search_twins_rejects_contains_against_a_numeric_field(db):
+    _twin_v1(db)
+    with pytest.raises(ValueError, match="numeric field"):
+        search_twins(db, "wearable", "mean_activation_score", contains="0.4")

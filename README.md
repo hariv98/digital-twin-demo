@@ -165,6 +165,26 @@ already-computed, already-stored data.
 - `GET /patient/{id}/emr`, `/genomic`, `/wearable` -- just one domain's embedding + pipeline_version
 - `GET /patient/{id}/hypotheses` -- stored hypotheses citing this patient, each with its
   `source_embedding_ids` (traceability references)
+- `GET /patient/{id}/audit-log` -- every audit log row for this patient (pipeline runs, twin
+  assembly), most recent first; `200` + an empty list for a patient with no history yet
+- `GET /patient/{id}/trace/{domain}` -- one domain's data joined with that domain's own audit
+  rows (when it ran, from which source file); `400` for an unknown domain, `404` for an unknown
+  patient
+- `GET /hypothesis/{id}/sources` -- resolves a hypothesis's `source_embedding_ids` into the real
+  domain data each one names, instead of leaving a caller to decode the opaque ID strings itself
+- `GET /patients/search?domain=...&field=...&contains=...|equals=...|min_value=...&max_value=...`
+  -- a narrow, whitelisted search across every patient's latest twin (e.g. `emr` diagnoses/
+  medications/symptoms by substring, `wearable` activation scores by range, `genomic`
+  pathway_scores by name + range via an added `key` parameter); `400` for an unrecognized field or
+  a missing/mismatched operator, not a silent empty result
+
+Every timestamp in a response (`created_at`, audit log `timestamp`) is paired with its own
+`*_relative` string (e.g. `"2 months ago"`) -- Safe-Harbor-style display: the exact UTC value
+stays available for genuine audit use, but a person-facing view defaults to the relative form.
+
+None of the above endpoints require authentication -- same as every other endpoint in this
+project (see Known Issues in PROGRESS.md). Fine for a local, single-user demo; do not expose this
+API beyond localhost or a trusted network without adding access control first.
 
 ## Database
 

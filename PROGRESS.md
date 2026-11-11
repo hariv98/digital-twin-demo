@@ -2,14 +2,14 @@
 
 ## Current Phase
 
-Phase 12 -- Adopt Alembic for schema migrations
+Phase 13 -- Query/trace layer
 
 ## Status
 
-Complete -- all 8 original phases plus all four post-review refinements complete. Next up (per
-a scoped plan agreed with the user, not yet started): query/trace layer, missing-data detection,
-a persisted cross-source identity-mapping table, a real-1000-Genomes-data attempt, and
-run-from-the-app actions behind an opt-in flag. See Next Steps.
+Complete -- all 8 original phases, all four post-review refinements, and Phase 13 (query/trace
+layer, first of the five agreed fixes after Alembic) complete. Next up (per the agreed phase
+order): missing-data detection, a persisted cross-source identity-mapping table, a
+real-1000-Genomes-data attempt, and run-from-the-app actions behind an opt-in flag. See Next Steps.
 
 | Phase | Name | Status |
 |---|---|---|
@@ -26,6 +26,7 @@ run-from-the-app actions behind an opt-in flag. See Next Steps.
 | 10 | Deployment: bake in the demo database (refinement) | Complete |
 | 11 | Deployment: Render Blueprint (refinement) | Complete |
 | 12 | Adopt Alembic for schema migrations (refinement) | Complete |
+| 13 | Query/trace layer (refinement) | Complete |
 
 ## Completed
 
@@ -729,6 +730,107 @@ both want new columns/tables)
       anyone with their own pre-Alembic local database (not the project's own committed baseline,
       which is already stamped)
 
+**Phase 13 -- Query/trace layer**: first of the user's five requested fixes after Alembic
+(phase order: Alembic, then query/trace layer, then missing-data, then identity mapping, then
+real genomics, then run-from-the-app). Authentication stays explicitly out of scope throughout
+(documented limitation, no API keys added). Closes two gaps the project had carried since Phase
+6/7: no read access to the audit log at all, and every stored timestamp displayed as a raw
+exact UTC value rather than the Safe-Harbor-style relative-time display agreed with the user
+- [x] `src/governance/time_display.py` (new) -- `relative_time()`: "2 months ago"/"in 3 hours"/
+      "just now" style strings, computed fresh on every call, never persisted -- the exact UTC
+      timestamp stays available wherever it's already stored, for genuine audit/traceability use;
+      only the person-facing *display* defaults to the relative form. `to_utc_aware()` fixes a
+      real round-trip gap confirmed by direct query: SQLite drops the `tzinfo` marker on read even
+      though every write path in this project already uses `datetime.now(timezone.utc)` -- without
+      re-attaching UTC at the display boundary, naive-vs-aware datetime subtraction would raise
+- [x] `src/governance/retrieval.py` (new) -- `get_audit_log_entries()`/
+      `get_audit_log_entries_for_stage()`: the audit log had a writer (`log_audit_event`, Phase 6)
+      but no reader at all before this phase. Deliberately twin-agnostic (works off a raw
+      `patient_id` string, not a `DigitalTwin`) to avoid a real circular import:
+      `src.digital_twin.assembly` already imports `src.governance.audit`, so `src.governance`
+      importing `src.digital_twin` back would create a cycle -- the twin-aware merging logic lives
+      in `api/main.py` instead, which already depends on both packages
+- [x] Found and fixed a real structural gap while wiring the trace endpoint below:
+      `GET /patient/{id}/trace/{domain}` initially returned zero audit rows for every domain.
+      Root cause -- not a bug in the new code, but the disjoint-ID-space limitation this project
+      has documented since Phase 4 made concrete: the EMR/wearable/genomics pipelines log their
+      own audit rows under their own raw source ID (a Synthea UUID, "S1", a VCF sample ID), never
+      under a digital twin's unified `patient_id`, because `DigitalTwin` never recorded which
+      source ID produced each domain. Fixed by adding `emr_source_id`/`genomic_source_id`/
+      `wearable_source_id` (nullable `String`) to `DigitalTwin`, threading them through
+      `assemble_and_store_twin()`/`orchestrate_twin_for_patient()`, and generating+applying an
+      Alembic migration for the real database (tested on a copy first, per Phase 12's established
+      discipline) -- `migrations/versions/83701f09942d_...py`. This is narrower than the full
+      identity-mapping table the user asked for next (a twin-assembly-time provenance pointer, not
+      a cohort-level identity-matching decision table) and doesn't replace that upcoming work
+- [x] `src/digital_twin/retrieval.py` -- `get_twin_domain()`'s returned dict gained `source_id`;
+      added `search_twins()`, a deliberately narrow whitelist of (domain, field) combinations
+      (`SEARCHABLE_STRING_LIST_FIELDS`/`SEARCHABLE_STRING_SCALAR_FIELDS`/
+      `SEARCHABLE_NUMERIC_SCALAR_FIELDS`/`SEARCHABLE_KEYED_NUMERIC_FIELDS`) rather than a generic
+      query language over the `*_summary` JSON blobs -- every searchable field is one this
+      project's own `summary.py` modules already produce, so searching never opens a new data path
+      or surfaces anything not already reachable through `get_twin_domain()`. Raises `ValueError`
+      (surfaced as a 400 by the API) for an unrecognized (domain, field) pair, a query with no
+      operator at all, or an operator that doesn't fit the field's type
+- [x] `src/fusion_layer/formatting.py` -- `parse_embedding_id()`, the inverse of `embedding_id()`;
+      returns `None` (never raises) for anything that doesn't parse cleanly, since a citation-
+      resolution caller treats a malformed reference the same as "doesn't resolve"
+- [x] `src/fusion_layer/retrieval.py` -- `get_hypothesis_by_id()`/`get_hypothesis_sources()`: makes
+      the "traceability layer" guarantee (architecture doc Section 5 -- every hypothesis's
+      `source_embedding_ids` is checked against its real candidate list before storage) directly
+      queryable instead of leaving a caller to decode opaque `"patient-1:v1:emr"`-style strings
+      itself. Returns `{"hypothesis", "resolved": [...], "unresolved": [...]}`; `unresolved`
+      should always be empty for any hypothesis this system actually generated
+- [x] `api/schemas.py`/`api/main.py` -- four new read-only endpoints, all behind the same
+      no-authentication posture as every existing endpoint (documented limitation, unchanged by
+      this phase): `GET /patient/{id}/audit-log` (merges rows logged under the twin's own
+      `patient_id` with, per domain, that domain's own pipeline-run rows looked up via its
+      recorded `source_id`; empty list, not 404, for a patient with no history); `GET
+      /patient/{id}/trace/{domain}` (one domain's summary+embedding_id+pipeline_version+source_id
+      joined with that domain's own audit rows; 400 for an unknown domain, 404 for an unknown
+      patient, empty `audit_log` -- not an error -- when `source_id` is `None`); `GET
+      /hypothesis/{id}/sources` (resolves `source_embedding_ids` into real domain data; 404 for an
+      unknown hypothesis id); `GET /patients/search` (thin wrapper over `search_twins()`, a
+      `ValueError` becomes a 400 with the underlying message). Every new timestamp field is paired
+      with its own `*_relative` string (`FullTwinResponse`/`HypothesisResponse` gained
+      `created_at_relative`; the new `AuditLogEntryResponse` carries `timestamp_relative`)
+- [x] `app/main.py` -- two new top-level tabs ("Audit Log": every audit row for the selected
+      patient in a table, most recent first; "Search": a form built from the same whitelist
+      `search_twins()` enforces, not a free-text query box) plus two existing views reworked: each
+      digital-twin domain panel gained a "Provenance" expander showing its `source_id` (with the
+      demo-convention caveat restated inline) and that domain's own trace audit rows; the
+      Hypotheses tab's opaque `source_embedding_ids` code block was replaced with
+      `/hypothesis/{id}/sources`-resolved, human-readable source entries (with an explicit warning
+      block for the `unresolved` case, which should never actually trigger)
+- [x] `tests/test_governance.py`/`test_fusion_layer.py`/`test_digital_twin.py`/`test_api.py` --
+      added tests for every new function and endpoint above: `time_display.py`'s unit-boundary
+      behavior and naive/future-timestamp handling; `governance/retrieval.py`'s per-patient and
+      per-stage filtering; `parse_embedding_id()`'s round-trip and malformed-input cases;
+      `get_hypothesis_sources()`'s resolved/unresolved paths; `search_twins()` across every
+      whitelisted field kind plus every error path (unknown field, missing operator, wrong
+      operator for the field's type, missing `key` for `pathway_scores`, latest-version-only); all
+      four new endpoints' 200/400/404 behavior, including that an unknown patient's audit log is a
+      200+empty list (not a 404) and that a twin assembled without a `source_id` still traces
+      cleanly with an empty `audit_log`
+- [x] Verified the UI changes without a connected browser extension this session: ran the API and
+      Streamlit app locally, confirmed the 4 new endpoints return correct real data via `curl`
+      against the project's actual 5-patient database, then drove `app/main.py` headlessly through
+      Streamlit's own `AppTest` framework (executes the real script in-process against the live
+      local API) -- confirmed no exceptions on initial render, the Audit Log tab's dataframe
+      renders 119 real rows for patient-1, the Search tab's widgets (domain/field selectors, a
+      "Contains"/"Pathway name"/min-max set that changes with the selected field) exist and a real
+      button-click search for `emr`/`diagnoses` contains `"Fibromyalgia"` correctly returns only
+      patient-1, a genomic keyed-number search against the real (all-`-0.0`) `Drug metabolism`
+      pathway correctly returns no matches, and the empty-query case shows the "Enter at least one
+      search condition" warning rather than erroring
+- [x] Verified end-to-end in Docker across the established 3-scenario convention (schema-affecting
+      change, since this phase added the `source_id` migration): baked-in DB with no volume mount
+      (`/trace/emr` correctly returns `source_id` and 40 real audit rows); `docker compose up`'s
+      volume-mounted DB (`/patients/search` and `/hypothesis/1/sources` both correct against the
+      live host database); a genuinely fresh `DATABASE_URL` with no existing file (confirmed both
+      migrations run in order from the log output -- `-> 30894153b2bf` baseline, then
+      `30894153b2bf -> 83701f09942d` source_id columns -- not just the baseline alone)
+
 ## Test Status
 
 Verified in both environments:
@@ -976,6 +1078,31 @@ and a genuinely fresh `DATABASE_URL` with no existing file) that all three paths
 the first two as a no-op migration check, the third by actually running the baseline migration and
 creating the schema from scratch.
 
+**Phase 13 -- Query/trace layer (2026-11-10)**, 53 new tests across four files (11 in
+`test_governance.py`: time-display + audit-log retrieval; 6 in `test_fusion_layer.py`:
+`parse_embedding_id()` + `get_hypothesis_sources()`; 11 in `test_digital_twin.py`:
+`search_twins()`; 25 in `test_api.py`: the 4 new endpoints):
+
+Local venv:
+```
+164 passed, 1 warning in 210.15s (0:03:30)
+```
+
+Docker (`docker compose build` then `docker compose run --rm app pytest -q`):
+```
+164 passed in 402.94s (0:06:42)
+```
+
+All 164 tests, across all ten test files, pass in both environments.
+
+Also verified end-to-end outside pytest: the real `data/processed/twin.db` was migrated (not
+stamped -- a genuine schema change this time) to revision `83701f09942d`, adding the 3 nullable
+`source_id` columns and backfilling them via a one-off script that re-ran
+`orchestrate_twins_for_cohort()` with the same positional demo-convention pairing used since
+Phase 4 (never deleting the existing version=1 rows or the 2 hypotheses that cite them -- both
+stay queryable exactly as before). See Phase 13 completed notes above for the full UI/Docker
+verification detail (AppTest-driven UI exercise, 3-scenario Docker DB check).
+
 ## Known Issues / Blockers
 
 - The EMR, wearable, and genomics source datasets have **disjoint patient ID spaces** (Synthea
@@ -1090,32 +1217,39 @@ creating the schema from scratch.
   either would close that gap, but needs its own thinking about request duration (the wearable/
   genomics cohort pipelines take minutes) and about not exposing `ANTHROPIC_API_KEY` usage to
   arbitrary API callers without some access control first (see below).
-- `AuditLogEntry` still has no read endpoint (`Hypothesis` now does, via `/patient/{id}/hypotheses`)
-  -- the "post hoc review" the doc's audit-logging concern is actually for still means direct
-  SQLAlchemy access to `data/processed/twin.db`'s `audit_log` table, not anything through the
-  running application.
+- **Resolved (Phase 13).** `AuditLogEntry` now has read endpoints
+  (`GET /patient/{id}/audit-log`, `GET /patient/{id}/trace/{domain}`) -- the "post hoc review" the
+  doc's audit-logging concern calls for no longer requires direct SQLAlchemy access to
+  `data/processed/twin.db`'s `audit_log` table. Historical note, kept for context: before this
+  phase, `Hypothesis` had a read endpoint (`/patient/{id}/hypotheses`, Phase 7) but the audit log
+  did not.
 - No authentication/access control on any API endpoint -- fine for a local single-user demo, but
   worth flagging explicitly before this is ever reachable from anywhere other than localhost/a
   trusted Docker network, since it currently serves patient-level data (synthetic, but still
   structured the way real patient data would be) to any caller that can reach port 8000.
 - **Done (Phase 12).**
-- Next up, per the plan agreed with the user (phase order: query/trace layer, then missing-data
-  detection, then the identity-mapping table, then a real-1000-Genomes-data attempt, then
-  run-from-the-app actions): a structured read-only query/trace layer (new endpoints resolving a
-  value back to its pipeline_version/source_file/audit entry -- no natural-language layer on top,
-  per that discussion); per-pipeline missing-data detection and flagging (`imputed` always
-  `False`, kept out of the Claude prompt, a simulated-gap demo on copied fixtures, not the real
-  5-patient data); a persisted, append-only, audit-logged `patient_id`/`emr_patient_id`/
-  `wearable_subject_id`/`genomic_sample_id`/`mapping_method`/`mapped_by`/`mapped_at` table
-  replacing the current ad hoc positional pairing (`mapping_method="demo-convention"` for the
-  existing pairing, with prominent language that the three public datasets are not the same
-  people); an attempt at real 1000 Genomes data for 5 samples via EBI/NCBI/AWS mirrors and
-  `bcftools` region queries, strictly validating file type before ever treating a download as a
-  VCF, with the current hand-crafted VCF kept as a clearly labeled fallback if every real source
-  fails; and run-from-the-app POST endpoints (pipeline run / twin assembly / hypothesis
-  generation as background jobs with a status endpoint) gated behind an `ENABLE_RUN_ACTIONS` env
-  flag, off by default, bound to localhost only, with every run audit-logged. Authentication
-  stays explicitly out of scope for all of this (documented limitation, no API keys added).
+- **Done (Phase 13).** The query/trace layer (`GET /patient/{id}/audit-log`,
+  `GET /patient/{id}/trace/{domain}`, `GET /hypothesis/{id}/sources`, `GET /patients/search`) is
+  live and surfaced in the Streamlit UI (Audit Log tab, Search tab, per-domain Provenance
+  expanders, resolved hypothesis sources). Authentication is still explicitly out of scope for all
+  of this (documented limitation, no API keys added) -- unauthenticated read access to this data
+  is only acceptable for a local/trusted-network demo, same caveat as every pre-existing endpoint.
+- Next up, per the plan agreed with the user (phase order: Alembic, then query/trace layer -- both
+  done -- then missing-data detection, then the identity-mapping table, then a
+  real-1000-Genomes-data attempt, then run-from-the-app actions): per-pipeline missing-data
+  detection and flagging (`imputed` always `False`, kept out of the Claude prompt, a
+  simulated-gap demo on copied fixtures, not the real 5-patient data); a persisted, append-only,
+  audit-logged `patient_id`/`emr_patient_id`/`wearable_subject_id`/`genomic_sample_id`/
+  `mapping_method`/`mapped_by`/`mapped_at` table replacing the current ad hoc positional pairing
+  (`mapping_method="demo-convention"` for the existing pairing, with prominent language that the
+  three public datasets are not the same people) -- then present the user two options for
+  producing genuinely linked data and wait for their choice before building either; an attempt at
+  real 1000 Genomes data for 5 samples via EBI/NCBI/AWS mirrors and `bcftools` region queries,
+  strictly validating file type before ever treating a download as a VCF, with the current
+  hand-crafted VCF kept as a clearly labeled fallback if every real source fails; and
+  run-from-the-app POST endpoints (pipeline run / twin assembly / hypothesis generation as
+  background jobs with a status endpoint) gated behind an `ENABLE_RUN_ACTIONS` env flag, off by
+  default, bound to localhost only, with every run audit-logged.
 - Consider adding retry-on-schema-violation to `generate_hypothesis()` (distinct from
   `_call_claude()`'s existing transient-network retry) -- Phase 9 hit two one-off Claude tool-call
   formatting misses that both succeeded on a plain retry (see Known Issues); an automatic bounded

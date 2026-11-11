@@ -1,6 +1,12 @@
 """Pydantic response models for api/main.py. Kept separate from the route definitions so the
 response *shape* (what a client can rely on) is easy to read without the routing/DB-lookup
 logic around it.
+
+Every timestamp field below is paired with its own `*_relative` string (e.g. "2 months ago",
+via src.governance.time_display.relative_time()) -- Safe-Harbor-style date handling (see that
+module's docstring): the exact UTC timestamp stays available for genuine traceability/audit
+purposes, but a person-facing display defaults to the relative form rather than a precise date
+tied to a specific patient.
 """
 
 from datetime import datetime
@@ -12,6 +18,7 @@ class DomainEmbedding(BaseModel):
     pipeline_version: str
     embedding: list[float]
     summary: dict
+    source_id: str | None
 
 
 class FullTwinResponse(BaseModel):
@@ -23,6 +30,7 @@ class FullTwinResponse(BaseModel):
     patient_id: str
     version: int
     created_at: datetime
+    created_at_relative: str
     emr: DomainEmbedding
     genomic: DomainEmbedding
     wearable: DomainEmbedding
@@ -31,7 +39,9 @@ class FullTwinResponse(BaseModel):
 class DomainResponse(BaseModel):
     """GET /patient/{id}/{emr,genomic,wearable} -- exactly one domain's slice. Deliberately
     has no field that could carry another domain's data -- there's no way to construct this
-    model with EMR/genomic/wearable data mixed together."""
+    model with EMR/genomic/wearable data mixed together. `source_id` is the raw EMR/genomics/
+    wearable source-dataset ID this domain's data actually came from (None for a twin assembled
+    before that was recorded, or assembled without one -- see DigitalTwin.{domain}_source_id)."""
 
     patient_id: str
     version: int
@@ -39,6 +49,7 @@ class DomainResponse(BaseModel):
     pipeline_version: str
     embedding: list[float]
     summary: dict
+    source_id: str | None
 
 
 class HypothesisResponse(BaseModel):
@@ -46,6 +57,7 @@ class HypothesisResponse(BaseModel):
 
     id: int
     created_at: datetime
+    created_at_relative: str
     model: str
     subgroup_trait: str
     supporting_evidence: list[str]
@@ -60,3 +72,89 @@ class HypothesesResponse(BaseModel):
 
 class PatientsResponse(BaseModel):
     patient_ids: list[str]
+
+
+class AuditLogEntryResponse(BaseModel):
+    """One row from src.governance.models.AuditLogEntry -- the "post hoc review" record of a
+    single pipeline invocation."""
+
+    id: int
+    timestamp: datetime
+    timestamp_relative: str
+    patient_id: str | None
+    pipeline_stage: str
+    action: str
+    source_file: str | None
+    pipeline_version: str | None
+
+
+class AuditLogResponse(BaseModel):
+    """GET /patient/{id}/audit-log -- every audit row citing this patient, most recent first. An
+    empty list is a valid 200 (a patient with no audit history yet isn't an error), matching the
+    convention already established for GET /patient/{id}/hypotheses."""
+
+    patient_id: str
+    audit_log: list[AuditLogEntryResponse]
+
+
+class DomainTraceResponse(BaseModel):
+    """GET /patient/{id}/trace/{domain} -- the actual "where did this come from" answer: one
+    domain's summary + embedding_id + pipeline_version + source_id (same as DomainResponse),
+    joined with the audit-log rows for that specific domain's pipeline runs against this
+    patient. `audit_log` is necessarily empty when `source_id` is None (a twin assembled before
+    that was recorded) -- there's no raw source ID to look up a matching pipeline run by."""
+
+    patient_id: str
+    version: int
+    domain: str
+    pipeline_version: str
+    embedding_id: str
+    summary: dict
+    source_id: str | None
+    audit_log: list[AuditLogEntryResponse]
+
+
+class HypothesisSourceResponse(BaseModel):
+    """One of a hypothesis's source_embedding_ids, resolved into the real domain data it names
+    -- not just the opaque ID string."""
+
+    embedding_id: str
+    patient_id: str
+    version: int
+    domain: str
+    pipeline_version: str
+    summary: dict
+
+
+class HypothesisSourcesResponse(BaseModel):
+    """GET /hypothesis/{id}/sources -- a hypothesis's own claim plus every source_embedding_id
+    resolved into real stored domain data. `unresolved` should always be empty for a hypothesis
+    this system actually generated (reasoning.generate_hypothesis() rejects any ID outside the
+    real candidates it was given before a hypothesis is ever stored) -- a non-empty list here
+    would mean that guarantee had somehow been bypassed, not an expected outcome."""
+
+    hypothesis_id: int
+    subgroup_trait: str
+    confidence: float
+    created_at: datetime
+    created_at_relative: str
+    sources: list[HypothesisSourceResponse]
+    unresolved: list[str]
+
+
+class SearchMatch(BaseModel):
+    patient_id: str
+    version: int
+    matched_value: str | float
+
+
+class SearchResponse(BaseModel):
+    """GET /patients/search -- a narrow, whitelisted field search (see
+    src.digital_twin.retrieval's SEARCHABLE_* constants for the full list of what's searchable),
+    not a general query language. Returns which patients matched and the value that matched,
+    not a full twin dump -- a caller wanting more follows up with the existing per-domain/
+    trace endpoints."""
+
+    domain: str
+    field: str
+    matches: list[SearchMatch]

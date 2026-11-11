@@ -42,15 +42,32 @@ class DigitalTwin(Base):
     # Nullable so a twin assembled before this column existed still loads; every twin assembled
     # since always has one (assembly.py requires it).
     emr_summary = Column(JSON, nullable=True)
+    # The literal source-dataset ID this domain's data actually came from -- the raw Synthea
+    # FHIR Patient.id UUID used by orchestrate.py's `emr_patient_id` parameter. NOT a claim that
+    # this is "the same person" as this twin's own patient_id (see orchestrate.py's module
+    # docstring on why the EMR/wearable/genomics source datasets have disjoint ID spaces) --
+    # purely a provenance pointer, so a trace query can find the exact EMR pipeline run that
+    # produced this domain's embedding/summary, which otherwise logged its audit entry under
+    # this raw ID, not under the twin's own patient_id. Nullable: a twin assembled directly via
+    # assemble_and_store_twin() (most tests; any caller that isn't orchestrate.py) has no real
+    # source ID to record, and a twin assembled before this column existed has none either.
+    emr_source_id = Column(String, nullable=True)
 
     genomic_pipeline_version = Column(String, nullable=False)
     genomic_embedding = Column(JSON, nullable=False)  # list[float] -- genomic pathway profile
     # src/genomics_pipeline/summary.py's summarize_pathway_profile() output:
     # {"pathway_scores": {name: score}, "ancestry_pcs": list[float]}.
     genomic_summary = Column(JSON, nullable=True)
+    # The VCF sample column (orchestrate.py's `genomic_sample_id`) this domain's data came
+    # from -- see emr_source_id's comment above, same rationale, same nullability.
+    genomic_source_id = Column(String, nullable=True)
 
     wearable_pipeline_version = Column(String, nullable=False)
     wearable_embedding = Column(JSON, nullable=False)  # list[float] -- wearable physiological profile
     # src/wearable_pipeline/summary.py's summarize_wearable_profile() output:
     # {"mean_activation_score", "max_activation_score", "num_windows", "interpretation"}.
     wearable_summary = Column(JSON, nullable=True)
+    # The wearable subject folder name (orchestrate.py's `wearable_subject_id`, e.g. "S1") this
+    # domain's data came from -- see emr_source_id's comment above, same rationale, same
+    # nullability.
+    wearable_source_id = Column(String, nullable=True)

@@ -37,6 +37,9 @@ def assemble_and_store_twin(
     wearable_embedding: np.ndarray,
     wearable_pipeline_version: str,
     wearable_summary: dict,
+    emr_source_id: str | None = None,
+    genomic_source_id: str | None = None,
+    wearable_source_id: str | None = None,
 ) -> DigitalTwin:
     """Writes a new versioned digital twin row for `patient_id`. Never overwrites or deletes
     a previous version for that patient -- `version` is always one more than that patient's
@@ -47,6 +50,15 @@ def assemble_and_store_twin(
     assembled going forward always has one alongside its embedding; the fusion layer
     (formatting.py) reads these, not the embeddings, to build hypothesis prompts in clinical
     language rather than vector statistics.
+
+    The `*_source_id` parameters are optional traceability metadata -- the literal source-
+    dataset ID (a Synthea Patient.id UUID, a VCF sample column, a wearable subject folder name)
+    each domain's data actually came from, if the caller knows it (orchestrate.py's
+    orchestrate_twin_for_patient() always does and always passes these through; a caller
+    constructing a twin directly, e.g. most tests, usually doesn't have a real one to give).
+    Recording this is what lets a trace query find the actual EMR/genomics/wearable pipeline
+    run that produced this domain -- those pipelines log their own audit entries under this raw
+    source ID, not under the twin's own patient_id (see src/governance/retrieval.py).
     """
     twin = DigitalTwin(
         patient_id=patient_id,
@@ -54,12 +66,15 @@ def assemble_and_store_twin(
         emr_pipeline_version=emr_pipeline_version,
         emr_embedding=_as_list(emr_embedding),
         emr_summary=emr_summary,
+        emr_source_id=emr_source_id,
         genomic_pipeline_version=genomic_pipeline_version,
         genomic_embedding=_as_list(genomic_embedding),
         genomic_summary=genomic_summary,
+        genomic_source_id=genomic_source_id,
         wearable_pipeline_version=wearable_pipeline_version,
         wearable_embedding=_as_list(wearable_embedding),
         wearable_summary=wearable_summary,
+        wearable_source_id=wearable_source_id,
     )
     db.add(twin)
     db.commit()

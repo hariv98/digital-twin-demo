@@ -10,6 +10,7 @@ from src.db.session import get_db
 from src.digital_twin.assembly import assemble_and_store_twin
 from src.fusion_layer.formatting import embedding_id
 from src.fusion_layer.reasoning import store_hypothesis
+from src.governance.audit import log_audit_event
 
 EMR_EMBEDDING = [1.0, 2.0, 3.0]
 GENOMIC_EMBEDDING = [4.0, 5.0]
@@ -23,6 +24,10 @@ WEARABLE_SUMMARY = {
     "num_windows": 3,
     "interpretation": "moderate autonomic/stress activation",
 }
+
+EMR_SOURCE_ID = "synthea-uuid-test-123"
+GENOMIC_SOURCE_ID = "HG00096"
+WEARABLE_SOURCE_ID = "S1"
 
 
 @pytest.fixture
@@ -70,12 +75,15 @@ def seeded_twin(db_session):
         emr_embedding=EMR_EMBEDDING,
         emr_pipeline_version="emr-v0.1.0",
         emr_summary=EMR_SUMMARY,
+        emr_source_id=EMR_SOURCE_ID,
         genomic_embedding=GENOMIC_EMBEDDING,
         genomic_pipeline_version="genomics-v0.1.0",
         genomic_summary=GENOMIC_SUMMARY,
+        genomic_source_id=GENOMIC_SOURCE_ID,
         wearable_embedding=WEARABLE_EMBEDDING,
         wearable_pipeline_version="wearable-v0.1.0",
         wearable_summary=WEARABLE_SUMMARY,
+        wearable_source_id=WEARABLE_SOURCE_ID,
     )
 
 
@@ -120,19 +128,29 @@ def test_full_twin_returns_200_with_correctly_shaped_data(client, seeded_twin):
     assert response.status_code == 200
 
     data = response.json()
-    assert set(data.keys()) == {"patient_id", "version", "created_at", "emr", "genomic", "wearable"}
+    assert set(data.keys()) == {
+        "patient_id",
+        "version",
+        "created_at",
+        "created_at_relative",
+        "emr",
+        "genomic",
+        "wearable",
+    }
     assert data["patient_id"] == "patient-test"
     assert data["version"] == 1
+    assert data["created_at_relative"]  # non-empty; exact wording isn't this test's concern
 
-    for domain_key, embedding, pipeline_version, summary in (
-        ("emr", EMR_EMBEDDING, "emr-v0.1.0", EMR_SUMMARY),
-        ("genomic", GENOMIC_EMBEDDING, "genomics-v0.1.0", GENOMIC_SUMMARY),
-        ("wearable", WEARABLE_EMBEDDING, "wearable-v0.1.0", WEARABLE_SUMMARY),
+    for domain_key, embedding, pipeline_version, summary, source_id in (
+        ("emr", EMR_EMBEDDING, "emr-v0.1.0", EMR_SUMMARY, EMR_SOURCE_ID),
+        ("genomic", GENOMIC_EMBEDDING, "genomics-v0.1.0", GENOMIC_SUMMARY, GENOMIC_SOURCE_ID),
+        ("wearable", WEARABLE_EMBEDDING, "wearable-v0.1.0", WEARABLE_SUMMARY, WEARABLE_SOURCE_ID),
     ):
-        assert set(data[domain_key].keys()) == {"pipeline_version", "embedding", "summary"}
+        assert set(data[domain_key].keys()) == {"pipeline_version", "embedding", "summary", "source_id"}
         assert data[domain_key]["embedding"] == embedding
         assert data[domain_key]["pipeline_version"] == pipeline_version
         assert data[domain_key]["summary"] == summary
+        assert data[domain_key]["source_id"] == source_id
 
 
 def test_full_twin_returns_404_for_unknown_patient(client):
@@ -146,54 +164,66 @@ def test_full_twin_returns_404_for_unknown_patient(client):
 
 
 @pytest.mark.parametrize(
-    "domain,expected_embedding,expected_pipeline_version,expected_summary",
+    "domain,expected_embedding,expected_pipeline_version,expected_summary,expected_source_id",
     [
-        ("emr", EMR_EMBEDDING, "emr-v0.1.0", EMR_SUMMARY),
-        ("genomic", GENOMIC_EMBEDDING, "genomics-v0.1.0", GENOMIC_SUMMARY),
-        ("wearable", WEARABLE_EMBEDDING, "wearable-v0.1.0", WEARABLE_SUMMARY),
+        ("emr", EMR_EMBEDDING, "emr-v0.1.0", EMR_SUMMARY, EMR_SOURCE_ID),
+        ("genomic", GENOMIC_EMBEDDING, "genomics-v0.1.0", GENOMIC_SUMMARY, GENOMIC_SOURCE_ID),
+        ("wearable", WEARABLE_EMBEDDING, "wearable-v0.1.0", WEARABLE_SUMMARY, WEARABLE_SOURCE_ID),
     ],
 )
 def test_domain_endpoint_returns_200_with_correctly_shaped_data(
-    client, seeded_twin, domain, expected_embedding, expected_pipeline_version, expected_summary
+    client, seeded_twin, domain, expected_embedding, expected_pipeline_version, expected_summary, expected_source_id
 ):
     response = client.get(f"/patient/patient-test/{domain}")
     assert response.status_code == 200
 
     data = response.json()
-    assert set(data.keys()) == {"patient_id", "version", "domain", "pipeline_version", "embedding", "summary"}
+    assert set(data.keys()) == {
+        "patient_id",
+        "version",
+        "domain",
+        "pipeline_version",
+        "embedding",
+        "summary",
+        "source_id",
+    }
     assert data["patient_id"] == "patient-test"
     assert data["version"] == 1
     assert data["domain"] == domain
     assert data["pipeline_version"] == expected_pipeline_version
     assert data["embedding"] == expected_embedding
     assert data["summary"] == expected_summary
+    assert data["source_id"] == expected_source_id
 
 
 @pytest.mark.parametrize(
-    "domain,other_embeddings,other_pipeline_versions,other_summaries",
+    "domain,other_embeddings,other_pipeline_versions,other_summaries,other_source_ids",
     [
         (
             "emr",
             [GENOMIC_EMBEDDING, WEARABLE_EMBEDDING],
             ["genomics-v0.1.0", "wearable-v0.1.0"],
             [GENOMIC_SUMMARY, WEARABLE_SUMMARY],
+            [GENOMIC_SOURCE_ID, WEARABLE_SOURCE_ID],
         ),
         (
             "genomic",
             [EMR_EMBEDDING, WEARABLE_EMBEDDING],
             ["emr-v0.1.0", "wearable-v0.1.0"],
             [EMR_SUMMARY, WEARABLE_SUMMARY],
+            [EMR_SOURCE_ID, WEARABLE_SOURCE_ID],
         ),
         (
             "wearable",
             [EMR_EMBEDDING, GENOMIC_EMBEDDING],
             ["emr-v0.1.0", "genomics-v0.1.0"],
             [EMR_SUMMARY, GENOMIC_SUMMARY],
+            [EMR_SOURCE_ID, GENOMIC_SOURCE_ID],
         ),
     ],
 )
 def test_domain_endpoint_never_includes_other_domains(
-    client, seeded_twin, domain, other_embeddings, other_pipeline_versions, other_summaries
+    client, seeded_twin, domain, other_embeddings, other_pipeline_versions, other_summaries, other_source_ids
 ):
     response = client.get(f"/patient/patient-test/{domain}")
     data = response.json()
@@ -202,13 +232,16 @@ def test_domain_endpoint_never_includes_other_domains(
     for other_domain in {"emr", "genomic", "wearable"} - {domain}:
         assert other_domain not in data
 
-    # The single embedding/pipeline_version/summary field never carries another domain's values.
+    # The single embedding/pipeline_version/summary/source_id field never carries another
+    # domain's values.
     for other_embedding in other_embeddings:
         assert data["embedding"] != other_embedding
     for other_pipeline_version in other_pipeline_versions:
         assert data["pipeline_version"] != other_pipeline_version
     for other_summary in other_summaries:
         assert data["summary"] != other_summary
+    for other_source_id in other_source_ids:
+        assert data["source_id"] != other_source_id
 
 
 def test_domain_endpoint_returns_404_for_unknown_patient(client):
@@ -233,6 +266,7 @@ def test_hypotheses_endpoint_returns_200_with_source_references(client, seeded_h
     assert set(hypothesis.keys()) == {
         "id",
         "created_at",
+        "created_at_relative",
         "model",
         "subgroup_trait",
         "supporting_evidence",
@@ -251,3 +285,192 @@ def test_hypotheses_endpoint_returns_200_with_empty_list_for_patient_with_none(c
     response = client.get("/patient/patient-test/hypotheses")
     assert response.status_code == 200
     assert response.json() == {"patient_id": "patient-test", "hypotheses": []}
+
+
+# ---------------------------------------------------------------------------
+# GET /patient/{id}/audit-log
+# ---------------------------------------------------------------------------
+
+
+def test_audit_log_endpoint_merges_twin_identity_rows_and_domain_source_id_rows(client, db_session, seeded_twin):
+    # Logged directly under the twin's own unified patient_id (digital_twin_assembly stage).
+    log_audit_event(
+        db=db_session, patient_id="patient-test", pipeline_stage="digital_twin_assembly",
+        action="assemble_and_store_twin", pipeline_version="emr=emr-v0.1.0",
+    )
+    # Logged under each domain's raw source ID, exactly how the real pipelines log it.
+    log_audit_event(
+        db=db_session, patient_id=EMR_SOURCE_ID, pipeline_stage="emr_pipeline",
+        action="run_emr_pipeline_for_patient", pipeline_version="emr-v0.1.0",
+    )
+    log_audit_event(
+        db=db_session, patient_id=GENOMIC_SOURCE_ID, pipeline_stage="genomics_pipeline",
+        action="run_genomics_pipeline", pipeline_version="genomics-v0.1.0",
+    )
+    # A row under some unrelated ID -- must never leak into this patient's audit log.
+    log_audit_event(
+        db=db_session, patient_id="unrelated-id", pipeline_stage="emr_pipeline",
+        action="run_emr_pipeline_for_patient", pipeline_version="emr-v0.1.0",
+    )
+
+    response = client.get("/patient/patient-test/audit-log")
+    assert response.status_code == 200
+
+    data = response.json()
+    assert data["patient_id"] == "patient-test"
+    stages = {row["pipeline_stage"] for row in data["audit_log"]}
+    assert stages == {"digital_twin_assembly", "emr_pipeline", "genomics_pipeline"}
+    assert all(row["patient_id"] != "unrelated-id" for row in data["audit_log"])
+    for row in data["audit_log"]:
+        assert set(row.keys()) == {
+            "id", "timestamp", "timestamp_relative", "patient_id", "pipeline_stage",
+            "action", "source_file", "pipeline_version",
+        }
+        assert row["timestamp_relative"]
+
+
+def test_audit_log_endpoint_includes_the_assembly_row_assemble_and_store_twin_itself_logs(client, seeded_twin):
+    """assemble_and_store_twin() (seeded_twin's own fixture) logs its own digital_twin_assembly
+    row as a side effect -- so a freshly-seeded twin's audit log is never actually empty."""
+    response = client.get("/patient/patient-test/audit-log")
+    assert response.status_code == 200
+
+    data = response.json()
+    assert data["patient_id"] == "patient-test"
+    assert [row["pipeline_stage"] for row in data["audit_log"]] == ["digital_twin_assembly"]
+
+
+def test_audit_log_endpoint_returns_empty_list_for_unknown_patient_not_404(client):
+    """Not a 404: an unknown patient simply has no twin to look up domain source_ids from, and
+    get_audit_log_entries() itself just returns an empty list for a patient with no rows."""
+    response = client.get("/patient/no-such-patient/audit-log")
+    assert response.status_code == 200
+    assert response.json() == {"patient_id": "no-such-patient", "audit_log": []}
+
+
+# ---------------------------------------------------------------------------
+# GET /patient/{id}/trace/{domain}
+# ---------------------------------------------------------------------------
+
+
+def test_trace_endpoint_returns_domain_data_joined_with_that_domains_audit_rows(client, db_session, seeded_twin):
+    log_audit_event(
+        db=db_session, patient_id=EMR_SOURCE_ID, pipeline_stage="emr_pipeline",
+        action="run_emr_pipeline_for_patient", pipeline_version="emr-v0.1.0", source_file="patient.json",
+    )
+    # A different domain's row under a different source ID -- must not leak into /trace/emr.
+    log_audit_event(
+        db=db_session, patient_id=GENOMIC_SOURCE_ID, pipeline_stage="genomics_pipeline",
+        action="run_genomics_pipeline", pipeline_version="genomics-v0.1.0",
+    )
+
+    response = client.get("/patient/patient-test/trace/emr")
+    assert response.status_code == 200
+
+    data = response.json()
+    assert data["patient_id"] == "patient-test"
+    assert data["domain"] == "emr"
+    assert data["source_id"] == EMR_SOURCE_ID
+    assert data["embedding_id"] == embedding_id("patient-test", 1, "emr")
+    assert data["summary"] == EMR_SUMMARY
+    assert len(data["audit_log"]) == 1
+    assert data["audit_log"][0]["pipeline_stage"] == "emr_pipeline"
+    assert data["audit_log"][0]["source_file"] == "patient.json"
+
+
+def test_trace_endpoint_returns_empty_audit_log_when_no_source_id_recorded(client, db_session):
+    """A twin assembled without source_ids (e.g. from before that column existed) still returns
+    its domain data -- just with an empty audit_log, not an error."""
+    assemble_and_store_twin(
+        db_session,
+        patient_id="patient-no-source",
+        emr_embedding=EMR_EMBEDDING,
+        emr_pipeline_version="emr-v0.1.0",
+        emr_summary=EMR_SUMMARY,
+        genomic_embedding=GENOMIC_EMBEDDING,
+        genomic_pipeline_version="genomics-v0.1.0",
+        genomic_summary=GENOMIC_SUMMARY,
+        wearable_embedding=WEARABLE_EMBEDDING,
+        wearable_pipeline_version="wearable-v0.1.0",
+        wearable_summary=WEARABLE_SUMMARY,
+    )
+
+    response = client.get("/patient/patient-no-source/trace/emr")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["source_id"] is None
+    assert data["audit_log"] == []
+
+
+def test_trace_endpoint_returns_400_for_unknown_domain(client, seeded_twin):
+    response = client.get("/patient/patient-test/trace/not_a_real_domain")
+    assert response.status_code == 400
+
+
+def test_trace_endpoint_returns_404_for_unknown_patient(client):
+    response = client.get("/patient/no-such-patient/trace/emr")
+    assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# GET /hypothesis/{id}/sources
+# ---------------------------------------------------------------------------
+
+
+def test_hypothesis_sources_endpoint_resolves_every_source_embedding_id(client, seeded_hypothesis):
+    response = client.get(f"/hypothesis/{seeded_hypothesis.id}/sources")
+    assert response.status_code == 200
+
+    data = response.json()
+    assert data["hypothesis_id"] == seeded_hypothesis.id
+    assert data["subgroup_trait"] == "test subgroup trait"
+    assert data["created_at_relative"]
+    assert data["unresolved"] == []
+    assert len(data["sources"]) == 2
+
+    sources_by_domain = {s["domain"]: s for s in data["sources"]}
+    assert sources_by_domain["emr"]["patient_id"] == "patient-test"
+    assert sources_by_domain["emr"]["summary"] == EMR_SUMMARY
+    assert sources_by_domain["genomic"]["summary"] == GENOMIC_SUMMARY
+
+
+def test_hypothesis_sources_endpoint_returns_404_for_unknown_hypothesis_id(client):
+    response = client.get("/hypothesis/999999/sources")
+    assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# GET /patients/search
+# ---------------------------------------------------------------------------
+
+
+def test_search_endpoint_returns_200_with_matches(client, seeded_twin):
+    response = client.get(
+        "/patients/search", params={"domain": "emr", "field": "diagnoses", "contains": "Fibromyalgia"}
+    )
+    assert response.status_code == 200
+
+    data = response.json()
+    assert data["domain"] == "emr"
+    assert data["field"] == "diagnoses"
+    assert data["matches"] == [{"patient_id": "patient-test", "version": 1, "matched_value": "Fibromyalgia"}]
+
+
+def test_search_endpoint_returns_empty_matches_when_nothing_matches(client, seeded_twin):
+    response = client.get(
+        "/patients/search", params={"domain": "emr", "field": "diagnoses", "contains": "no-such-diagnosis"}
+    )
+    assert response.status_code == 200
+    assert response.json()["matches"] == []
+
+
+def test_search_endpoint_returns_400_for_unknown_field(client, seeded_twin):
+    response = client.get(
+        "/patients/search", params={"domain": "emr", "field": "not_a_real_field", "contains": "x"}
+    )
+    assert response.status_code == 400
+
+
+def test_search_endpoint_returns_400_when_no_operator_given(client, seeded_twin):
+    response = client.get("/patients/search", params={"domain": "emr", "field": "diagnoses"})
+    assert response.status_code == 400

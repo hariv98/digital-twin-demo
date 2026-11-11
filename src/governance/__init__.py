@@ -8,10 +8,21 @@
 from src.governance.audit import log_audit_event
 from src.governance.fairness_check import SubgroupFairnessResult, check_subgroup_fairness
 from src.governance.models import AuditLogEntry
+from src.governance.retrieval import (
+    PIPELINE_STAGE_BY_DOMAIN,
+    get_audit_log_entries,
+    get_audit_log_entries_for_stage,
+)
+from src.governance.time_display import relative_time, to_utc_aware
 
 __all__ = [
     "AuditLogEntry",
+    "PIPELINE_STAGE_BY_DOMAIN",
     "SubgroupFairnessResult",
     "check_subgroup_fairness",
+    "get_audit_log_entries",
+    "get_audit_log_entries_for_stage",
     "log_audit_event",
+    "relative_time",
+    "to_utc_aware",
 ]

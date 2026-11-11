@@ -60,7 +60,9 @@ if not patient_ids:
 
 patient_id = st.selectbox("Select a patient", patient_ids)
 
-twin_view, hypotheses_view = st.tabs(["Digital Twin", "Hypotheses"])
+twin_view, hypotheses_view, audit_view, search_view = st.tabs(
+    ["Digital Twin", "Hypotheses", "Audit Log", "Search"]
+)
 
 
 def _render_emr_summary(summary: dict) -> None:
@@ -100,13 +102,36 @@ _SUMMARY_RENDERERS = {
 }
 
 
+def _render_audit_rows(rows: list[dict]) -> None:
+    if not rows:
+        st.caption("No audit log entries found for this pipeline run.")
+        return
+    for row in rows:
+        st.markdown(f"- **{row['action']}** -- {row['timestamp_relative']} (`{row['pipeline_version']}`)")
+        if row.get("source_file"):
+            st.caption(f"source file: `{row['source_file']}`")
+
+
 def _render_domain(domain_key: str, label: str, domain: dict) -> None:
     """Plain-language clinical summary as the primary view; the raw embedding vector (what
-    actually feeds clustering/similarity search) tucked into an expander for anyone who wants
-    the underlying numbers rather than the interpretation."""
+    actually feeds clustering/similarity search) and this domain's provenance trail each tucked
+    into their own expander for anyone who wants more than the interpretation."""
     st.markdown(f"**{label}**")
     st.caption(f"pipeline_version: `{domain['pipeline_version']}`")
     _SUMMARY_RENDERERS[domain_key](domain.get("summary") or {})
+
+    with st.expander("Provenance (where this domain's data came from)"):
+        source_id = domain.get("source_id")
+        if source_id:
+            st.caption(
+                f"source dataset ID: `{source_id}` -- a demo-convention pairing across three "
+                "unrelated public datasets, not a claim that this is the same real person "
+                "across EMR/genomic/wearable sources."
+            )
+            trace = _get(f"/patient/{patient_id}/trace/{domain_key}")
+            _render_audit_rows((trace or {}).get("audit_log", []))
+        else:
+            st.caption("No source dataset ID recorded for this domain.")
 
     with st.expander("Technical detail (raw embedding vector)"):
         st.caption(f"dimension: {len(domain['embedding'])}")
@@ -119,7 +144,7 @@ with twin_view:
         st.info(f"No digital twin has been assembled for {patient_id} yet.")
     else:
         st.subheader(f"{patient_id} -- twin version {twin['version']}")
-        st.caption(f"Assembled at {twin['created_at']}")
+        st.caption(f"Assembled {twin['created_at_relative']}")
 
         all_tab, emr_tab, genomic_tab, wearable_tab = st.tabs(
             ["All domains", "EMR only", "Genomic only", "Wearable only"]
@@ -139,6 +164,31 @@ with twin_view:
         with wearable_tab:
             _render_domain("wearable", "Wearable Physiological Profile", twin["wearable"])
 
+def _render_hypothesis_sources(hypothesis_id: int) -> None:
+    """Resolves source_embedding_ids into the real domain data each one names, rather than
+    leaving the reader to decode opaque "patient-1:v1:emr"-style strings themselves."""
+    sources = _get(f"/hypothesis/{hypothesis_id}/sources")
+    if sources is None:
+        st.caption("Could not resolve this hypothesis's sources.")
+        return
+
+    for source in sources["sources"]:
+        st.markdown(
+            f"- **{source['domain']}** -- patient `{source['patient_id']}` "
+            f"(twin v{source['version']}, `{source['pipeline_version']}`)"
+        )
+        summary = source.get("summary") or {}
+        if summary:
+            st.caption(str(summary))
+
+    if sources["unresolved"]:
+        st.warning(
+            "The following cited sources could not be resolved against stored data -- this "
+            "should never happen, since every hypothesis is checked against its real candidate "
+            "embeddings before storage:\n" + "\n".join(sources["unresolved"])
+        )
+
+
 with hypotheses_view:
     data = _get(f"/patient/{patient_id}/hypotheses")
     hypotheses = (data or {}).get("hypotheses", [])
@@ -151,12 +201,100 @@ with hypotheses_view:
             st.markdown(f"#### {hypothesis['subgroup_trait']}")
             st.caption(
                 f"confidence: {hypothesis['confidence']:.2f} -- model: {hypothesis['model']} "
-                f"-- generated: {hypothesis['created_at']}"
+                f"-- generated {hypothesis['created_at_relative']}"
             )
 
             st.markdown("**Supporting evidence**")
             for evidence in hypothesis["supporting_evidence"]:
                 st.markdown(f"- {evidence}")
 
-            st.markdown("**Source embeddings (traceability)**")
-            st.code("\n".join(hypothesis["source_embedding_ids"]), language=None)
+            st.markdown("**Sources (traceability)**")
+            _render_hypothesis_sources(hypothesis["id"])
+
+with audit_view:
+    st.caption(
+        "Every pipeline run and twin assembly that contributed to this patient's record, most "
+        "recent first -- the post hoc review trail."
+    )
+    audit_data = _get(f"/patient/{patient_id}/audit-log")
+    audit_rows = (audit_data or {}).get("audit_log", [])
+
+    if not audit_rows:
+        st.info(f"No audit log entries found for {patient_id} yet.")
+    else:
+        st.dataframe(
+            [
+                {
+                    "when": row["timestamp_relative"],
+                    "pipeline_stage": row["pipeline_stage"],
+                    "action": row["action"],
+                    "pipeline_version": row["pipeline_version"],
+                    "source_file": row["source_file"],
+                }
+                for row in audit_rows
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+
+with search_view:
+    st.caption(
+        "A narrow, whitelisted search across every stored patient's latest twin -- not a "
+        "general query tool."
+    )
+
+    _SEARCH_FIELDS = {
+        "emr": {"diagnoses": "text", "medications": "text", "symptoms": "text"},
+        "wearable": {
+            "interpretation": "text",
+            "mean_activation_score": "number",
+            "max_activation_score": "number",
+            "num_windows": "number",
+        },
+        "genomic": {"pathway_scores": "keyed_number"},
+    }
+
+    search_domain = st.selectbox("Domain", list(_SEARCH_FIELDS), key="search_domain")
+    search_field = st.selectbox("Field", list(_SEARCH_FIELDS[search_domain]), key="search_field")
+    field_kind = _SEARCH_FIELDS[search_domain][search_field]
+
+    params: dict = {"domain": search_domain, "field": search_field}
+
+    if field_kind == "text":
+        contains = st.text_input("Contains")
+        if contains:
+            params["contains"] = contains
+    elif field_kind == "number":
+        col_min, col_max = st.columns(2)
+        min_value = col_min.number_input("Min value", value=None, step=0.1, format="%.2f")
+        max_value = col_max.number_input("Max value", value=None, step=0.1, format="%.2f")
+        if min_value is not None:
+            params["min_value"] = min_value
+        if max_value is not None:
+            params["max_value"] = max_value
+    else:  # keyed_number -- genomic pathway_scores
+        key = st.text_input("Pathway name")
+        col_min, col_max = st.columns(2)
+        min_value = col_min.number_input("Min value", value=None, step=0.1, format="%.2f")
+        max_value = col_max.number_input("Max value", value=None, step=0.1, format="%.2f")
+        if key:
+            params["key"] = key
+        if min_value is not None:
+            params["min_value"] = min_value
+        if max_value is not None:
+            params["max_value"] = max_value
+
+    if st.button("Search"):
+        if len(params) <= 2:
+            st.warning("Enter at least one search condition above.")
+        else:
+            response = requests.get(f"{API_BASE_URL}/patients/search", params=params, timeout=10)
+            if response.status_code == 400:
+                st.error(response.json().get("detail", "Invalid search."))
+            else:
+                response.raise_for_status()
+                matches = response.json()["matches"]
+                if not matches:
+                    st.info("No matches.")
+                else:
+                    st.dataframe(matches, width="stretch", hide_index=True)

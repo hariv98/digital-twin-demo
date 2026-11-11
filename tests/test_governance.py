@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -16,9 +17,12 @@ from src.emr_pipeline.pipeline import run_emr_pipeline_for_patient
 from src.fusion_layer.formatting import embedding_id
 from src.fusion_layer.reasoning import generate_and_store_hypothesis
 from src.genomics_pipeline.pipeline import run_genomics_pipeline
+from src.governance.audit import log_audit_event
 from src.governance.fairness_check import check_subgroup_fairness
 from src.governance.models import AuditLogEntry
 from src.governance.phi_check import check_demographics_for_phi, check_notes_for_phi, check_patient_record_for_phi
+from src.governance.retrieval import get_audit_log_entries, get_audit_log_entries_for_stage
+from src.governance.time_display import relative_time, to_utc_aware
 from src.wearable_pipeline.pipeline import run_wearable_pipeline
 
 
@@ -217,3 +221,114 @@ def test_fairness_check_stub_runs_and_flags_small_sample():
     assert set(result.metric_by_group.keys()) == {"A", "B"}
     assert result.n_per_group == {"A": 2, "B": 3}
     assert result.small_sample_warning is True  # 5 patients is always far below the real-world floor
+
+
+# ---------------------------------------------------------------------------
+# time_display.py -- Safe-Harbor-style display: exact UTC timestamp always kept, but a
+# person-facing relative-time string is computed fresh (never persisted) alongside it.
+# ---------------------------------------------------------------------------
+
+
+def test_to_utc_aware_attaches_utc_to_a_naive_datetime():
+    """Confirmed via direct query against the real DB that SQLite drops the tzinfo marker on
+    round-trip even though every write path uses datetime.now(timezone.utc) -- this is the fix
+    applied at the display boundary, not a general-purpose timezone converter."""
+    naive = datetime(2026, 1, 1, 12, 0, 0)
+    aware = to_utc_aware(naive)
+    assert aware.tzinfo == timezone.utc
+    assert aware.replace(tzinfo=None) == naive
+
+
+def test_to_utc_aware_leaves_an_already_aware_datetime_unchanged():
+    aware = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    assert to_utc_aware(aware) == aware
+
+
+@pytest.mark.parametrize(
+    "delta,expected",
+    [
+        (timedelta(seconds=5), "just now"),
+        (timedelta(seconds=30), "30 seconds ago"),
+        (timedelta(minutes=1), "1 minute ago"),
+        (timedelta(minutes=5), "5 minutes ago"),
+        (timedelta(hours=1), "1 hour ago"),
+        (timedelta(hours=3), "3 hours ago"),
+        (timedelta(days=1), "1 day ago"),
+        (timedelta(days=5), "5 days ago"),
+        (timedelta(days=60), "2 months ago"),
+        (timedelta(days=400), "1 year ago"),
+    ],
+)
+def test_relative_time_past_deltas_at_each_unit_boundary(delta, expected):
+    now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    assert relative_time(now - delta, now=now) == expected
+
+
+def test_relative_time_future_timestamp_reads_in_the_future():
+    now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    assert relative_time(now + timedelta(hours=2), now=now) == "in 2 hours"
+
+
+def test_relative_time_accepts_a_naive_datetime_as_utc():
+    """The exact failure mode this module was built for: a value read back from SQLite with no
+    tzinfo, despite having been written as UTC."""
+    now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    naive_one_hour_ago = (now - timedelta(hours=1)).replace(tzinfo=None)
+    assert relative_time(naive_one_hour_ago, now=now) == "1 hour ago"
+
+
+# ---------------------------------------------------------------------------
+# governance/retrieval.py -- read access to the audit log, the mechanism api/main.py's
+# /patient/{id}/audit-log and /patient/{id}/trace/{domain} endpoints are built on.
+# ---------------------------------------------------------------------------
+
+
+def test_get_audit_log_entries_returns_only_this_patients_rows_newest_first(db):
+    log_audit_event(
+        db=db, patient_id="patient-1", pipeline_stage="emr_pipeline",
+        action="run_emr_pipeline_for_patient", pipeline_version="emr-v0.1.0",
+    )
+    log_audit_event(
+        db=db, patient_id="patient-1", pipeline_stage="digital_twin_assembly",
+        action="assemble_and_store_twin", pipeline_version="emr=emr-v0.1.0",
+    )
+    log_audit_event(
+        db=db, patient_id="patient-2", pipeline_stage="emr_pipeline",
+        action="run_emr_pipeline_for_patient", pipeline_version="emr-v0.1.0",
+    )
+
+    rows = get_audit_log_entries(db, "patient-1")
+    assert len(rows) == 2
+    assert {row.pipeline_stage for row in rows} == {"emr_pipeline", "digital_twin_assembly"}
+    assert all(row.patient_id == "patient-1" for row in rows)
+    assert rows[0].timestamp >= rows[1].timestamp  # newest first
+
+
+def test_get_audit_log_entries_returns_empty_list_for_a_patient_with_no_history(db):
+    assert get_audit_log_entries(db, "no-such-patient") == []
+
+
+def test_get_audit_log_entries_for_stage_filters_to_just_that_pipeline_stage(db):
+    # Logged under the raw genomic sample ID, exactly as the real genomics pipeline does -- not
+    # under a digital twin's own unified patient_id (see this module's own docstring).
+    log_audit_event(
+        db=db, patient_id="HG00096", pipeline_stage="genomics_pipeline",
+        action="run_genomics_pipeline", pipeline_version="genomics-v0.1.0",
+    )
+    log_audit_event(
+        db=db, patient_id="HG00096", pipeline_stage="fusion_layer",
+        action="generate_and_store_hypothesis", pipeline_version="claude-sonnet-5",
+    )
+
+    rows = get_audit_log_entries_for_stage(db, "HG00096", "genomics_pipeline")
+    assert len(rows) == 1
+    assert rows[0].pipeline_stage == "genomics_pipeline"
+    assert rows[0].action == "run_genomics_pipeline"
+
+
+def test_get_audit_log_entries_for_stage_returns_empty_list_when_no_match(db):
+    log_audit_event(
+        db=db, patient_id="HG00096", pipeline_stage="genomics_pipeline",
+        action="run_genomics_pipeline", pipeline_version="genomics-v0.1.0",
+    )
+    assert get_audit_log_entries_for_stage(db, "HG00096", "wearable_pipeline") == []
