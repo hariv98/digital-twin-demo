@@ -21,6 +21,7 @@ from src.governance.audit import log_audit_event
 from src.governance.fairness_check import check_subgroup_fairness
 from src.governance.models import AuditLogEntry
 from src.governance.phi_check import check_demographics_for_phi, check_notes_for_phi, check_patient_record_for_phi
+from src.governance.redact import redact_source_file
 from src.governance.retrieval import get_audit_log_entries, get_audit_log_entries_for_stage
 from src.governance.time_display import relative_time, to_utc_aware
 from src.wearable_pipeline.pipeline import run_wearable_pipeline
@@ -332,3 +333,37 @@ def test_get_audit_log_entries_for_stage_returns_empty_list_when_no_match(db):
         action="run_genomics_pipeline", pipeline_version="genomics-v0.1.0",
     )
     assert get_audit_log_entries_for_stage(db, "HG00096", "wearable_pipeline") == []
+
+
+# ---------------------------------------------------------------------------
+# redact.py -- strips Synthea's name-bearing EMR bundle filename prefix before a source_file
+# value is ever served through a read endpoint (found while adding the query/trace layer: this
+# is the real bug that test_api.py's end-to-end identifier-leak test caught).
+# ---------------------------------------------------------------------------
+
+
+def test_redact_source_file_strips_the_name_prefix_before_a_uuid():
+    path = "data/raw/emr/Del587_Abernathy524_d98c0bff-46fc-7b08-a6a6-2fca67f0ab0b.json"
+    assert redact_source_file(path) == "data/raw/emr/d98c0bff-46fc-7b08-a6a6-2fca67f0ab0b.json"
+
+
+def test_redact_source_file_is_case_insensitive_about_the_uuid():
+    path = "data/raw/emr/Jane_Doe_D98C0BFF-46FC-7B08-A6A6-2FCA67F0AB0B.json"
+    assert redact_source_file(path) == "data/raw/emr/D98C0BFF-46FC-7B08-A6A6-2FCA67F0AB0B.json"
+
+
+def test_redact_source_file_leaves_a_path_with_no_uuid_unchanged():
+    # Genomics'/wearable's own source_file values -- no embedded real name to strip.
+    assert redact_source_file("data/raw/genomics/5patients_test.vcf.gz") == "data/raw/genomics/5patients_test.vcf.gz"
+    assert redact_source_file("data/raw/wearable/S1") == "data/raw/wearable/S1"
+
+
+def test_redact_source_file_passes_through_none_and_empty_string():
+    assert redact_source_file(None) is None
+    assert redact_source_file("") == ""
+
+
+def test_redact_source_file_handles_a_bare_filename_with_no_directory():
+    assert redact_source_file("Del587_Abernathy524_d98c0bff-46fc-7b08-a6a6-2fca67f0ab0b.json") == (
+        "d98c0bff-46fc-7b08-a6a6-2fca67f0ab0b.json"
+    )

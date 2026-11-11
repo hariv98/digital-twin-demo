@@ -164,9 +164,18 @@ with twin_view:
         with wearable_tab:
             _render_domain("wearable", "Wearable Physiological Profile", twin["wearable"])
 
-def _render_hypothesis_sources(hypothesis_id: int) -> None:
+def _render_hypothesis_sources(hypothesis_id: int, selected_patient_id: str) -> None:
     """Resolves source_embedding_ids into the real domain data each one names, rather than
-    leaving the reader to decode opaque "patient-1:v1:emr"-style strings themselves."""
+    leaving the reader to decode opaque "patient-1:v1:emr"-style strings themselves.
+
+    A cluster-level hypothesis can legitimately cite other cohort members' embeddings too
+    (architecture doc Section 4.2 -- a hypothesis describes a subgroup, not one person), so this
+    can't just hide those citations without breaking the traceability guarantee this endpoint
+    exists for. Instead: full clinical detail (diagnoses/medications/pathway scores/activation
+    data) is shown only for the currently selected patient; every other cited patient still gets
+    its identifying citation line (which patient, which domain, which twin version -- the actual
+    traceability reference), just never its structured summary content, so selecting one patient
+    never surfaces another patient's clinical data on this page."""
     sources = _get(f"/hypothesis/{hypothesis_id}/sources")
     if sources is None:
         st.caption("Could not resolve this hypothesis's sources.")
@@ -177,9 +186,15 @@ def _render_hypothesis_sources(hypothesis_id: int) -> None:
             f"- **{source['domain']}** -- patient `{source['patient_id']}` "
             f"(twin v{source['version']}, `{source['pipeline_version']}`)"
         )
-        summary = source.get("summary") or {}
-        if summary:
-            st.caption(str(summary))
+        if source["patient_id"] == selected_patient_id:
+            summary = source.get("summary") or {}
+            if summary:
+                st.caption(str(summary))
+        else:
+            st.caption(
+                "(another cohort member cited by this cluster-level hypothesis -- select that "
+                "patient to see their own data)"
+            )
 
     if sources["unresolved"]:
         st.warning(
@@ -209,7 +224,7 @@ with hypotheses_view:
                 st.markdown(f"- {evidence}")
 
             st.markdown("**Sources (traceability)**")
-            _render_hypothesis_sources(hypothesis["id"])
+            _render_hypothesis_sources(hypothesis["id"], patient_id)
 
 with audit_view:
     st.caption(

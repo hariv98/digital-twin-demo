@@ -830,6 +830,64 @@ exact UTC value rather than the Safe-Harbor-style relative-time display agreed w
       live host database); a genuinely fresh `DATABASE_URL` with no existing file (confirmed both
       migrations run in order from the log output -- `-> 30894153b2bf` baseline, then
       `30894153b2bf -> 83701f09942d` source_id columns -- not just the baseline alone)
+- [x] Asked (after reporting this phase complete) to confirm two specific guarantees before
+      moving on, which surfaced two real gaps -- both fixed in this phase, not deferred:
+      1. **A real, previously-undetected PHI leak, caught by a new end-to-end test.** Added
+         `tests/test_api.py::test_api_responses_never_leak_a_raw_patient_identifier_end_to_end`
+         (runs against the REAL `data/processed/twin.db` via a bare `TestClient(app)` with no
+         dependency override -- the exact wiring any other HTTP client of the running API has,
+         not the isolated per-test fixture every other test in that file uses -- and checks every
+         response from every new endpoint against each real patient's actual raw identifiers).
+         It immediately failed: `GET /patient/{id}/audit-log`'s `source_file` field returns
+         Synthea's own EMR bundle filename verbatim, and Synthea names those files
+         `"{given}_{family}_{patientId}.json"` (e.g.
+         `"Del587_Abernathy524_d98c0bff-....json"`) -- a real given+family name embedded directly
+         in a path string, despite every *structured* demographic field already being
+         de-identified upstream since Phase 1. This column has faithfully recorded that real path
+         since Phase 6; nothing read it back out through the running application until this
+         phase's audit-log/trace endpoints did, so the leak existed in the data the whole time but
+         had no way to reach a client before now. Fixed with a new, narrowly-scoped
+         `src/governance/redact.py` (`redact_source_file()`): if a `source_file`'s basename
+         contains a UUID, keeps only the UUID onward (the same value this project already
+         intentionally serves elsewhere as `source_id`), stripping whatever name-bearing prefix
+         preceded it; any other value (genomics'/wearable's own filenames, which don't embed a
+         real name) passes through unchanged. Applied at `api/main.py`'s `_audit_entries()` --
+         the one place both `/audit-log` and `/trace/{domain}` build their response rows from --
+         rather than changing what `log_audit_event()` actually writes, since the real,
+         already-logged audit history shouldn't be rewritten and no other phase's pipeline logic
+         needed to change. The new end-to-end test, plus 5 new direct unit tests for
+         `redact_source_file()` in `tests/test_governance.py`, now pass; confirmed live against
+         the real running API too (`/trace/emr`'s `source_file` is now
+         `"data/raw/emr/d98c0bff-....json"`, no name). One deliberate, documented carve-out in the
+         new test itself: each patient's own raw Synthea `Patient.id` UUID is excluded from that
+         patient's deny-list, since `DigitalTwin.emr_source_id` intentionally stores and
+         `/trace/emr` intentionally serves that exact value as a provenance pointer -- a
+         deliberate design choice (demo-convention pairing, not a real identity claim), distinct
+         from the real PHI categories (name/phone/SSN/driver's license/passport/address/DOB) the
+         test otherwise enforces strictly, including across patients.
+      2. **A real cross-patient data leak in the UI, introduced by this very phase.** Before this
+         phase, the Hypotheses tab showed a hypothesis's `source_embedding_ids` as opaque
+         `"patient-2:v1:emr"`-style strings (Phase 7) -- unreadable, but not a content leak. This
+         phase's resolved "Sources" view (replacing that opaque block) rendered every cited
+         patient's *full clinical summary*, so viewing patient-1's page could show patient-2's or
+         patient-4's actual diagnoses/medications, because a cluster-level hypothesis
+         legitimately cites multiple cohort members' embeddings (architecture doc Section 4.2 --
+         a hypothesis describes a subgroup, not one person) and `/hypothesis/{id}/sources`
+         correctly resolves all of them, by design, for traceability. Fixed in `app/main.py`:
+         `_render_hypothesis_sources()` now takes the currently-selected `patient_id` and shows
+         full summary content only for sources belonging to that patient; every other cited
+         patient still gets its identifying citation line (patient_id/domain/twin version -- the
+         actual traceability reference), just never its structured clinical content. New
+         `tests/test_app_ui.py` (new file -- `app/main.py` had no test coverage at all before
+         this, per Phase 11's own Known Issues note) runs the real script headlessly via
+         Streamlit's `AppTest` framework against a monkeypatched `requests.get` (so it's fast and
+         deterministic, independent of a live server/database) with a deliberately-crafted
+         two-patient/one-shared-hypothesis scenario; confirmed the test actually catches the
+         regression by re-running it against the pre-fix code first (fails as expected), then
+         confirmed it passes with the fix. The Search tab's cross-cohort results are a
+         deliberate, separately-labeled exception to "one patient's data at a time" (it's
+         explicitly a cohort-wide search tool, documented as such in its own caption), not
+         something this fix touches.
 
 ## Test Status
 
@@ -1103,6 +1161,27 @@ Phase 4 (never deleting the existing version=1 rows or the 2 hypotheses that cit
 stay queryable exactly as before). See Phase 13 completed notes above for the full UI/Docker
 verification detail (AppTest-driven UI exercise, 3-scenario Docker DB check).
 
+**Phase 13 follow-up -- the two confirm-before-proceeding checks (2026-11-10)**, 8 new tests (1
+new end-to-end leak test + 5 `redact_source_file()` unit tests in `test_governance.py`, 2 new UI
+isolation tests in `tests/test_app_ui.py`, a new test file -- `app/main.py` had no test coverage
+before this):
+
+Local venv:
+```
+172 passed, 1 warning in 220.66s (0:03:40)
+```
+
+Docker (`docker compose build` then `docker compose run --rm app pytest -q`):
+```
+172 passed in 418.30s (0:06:58)
+```
+
+All 172 tests, across all eleven test files, pass in both environments. No schema change in this
+follow-up, so the 3-scenario DB check wasn't re-run -- just the full suite, in both environments.
+See Phase 13 completed notes above for what the two new tests actually found (a real
+`source_file` PHI leak, a real cross-patient summary leak in the Hypotheses tab) and how each was
+fixed.
+
 ## Known Issues / Blockers
 
 - The EMR, wearable, and genomics source datasets have **disjoint patient ID spaces** (Synthea
@@ -1149,6 +1228,18 @@ verification detail (AppTest-driven UI exercise, 3-scenario Docker DB check).
   patient's actual known identifiers (`known_identifier_strings()`) before treating a `passed:
   False` result as a genuine leak, exactly as `tests/test_governance.py`'s third PHI check test
   does.
+- **Resolved (Phase 13 follow-up).** `audit_log.source_file` embedded a real given+family name
+  for every EMR-pipeline row, because Synthea names its FHIR bundle files
+  `"{given}_{family}_{patientId}.json"` -- invisible as long as nothing read that column back out
+  through the running application, until Phase 13's `/audit-log`/`/trace/{domain}` endpoints did.
+  Caught by a new end-to-end test checking real API responses against each real patient's actual
+  identifiers (not just governance's own internal PHI-check module, which only ever checked note
+  text, never this column). Fixed via `src/governance/redact.py`'s `redact_source_file()`,
+  applied at the one place both endpoints build their response rows from
+  (`api/main.py::_audit_entries()`) -- see Phase 13 completed notes above for the full writeup.
+  If a future pipeline/data source ever logs a `source_file` whose filename embeds a real
+  identifier in some *other* shape (not a name before a UUID), this redaction won't catch it --
+  it's a targeted fix for the one concrete pattern found, not a general filename-PHI scrubber.
 - No cross-cutting audit-logging/institutional-boundary enforcement beyond what Phase 6 built
   (audit logging + PHI/fairness check stubs) -- "institutional boundaries" (doc: "local data
   stays within institutional boundaries; only embeddings/model updates move", e.g. federated

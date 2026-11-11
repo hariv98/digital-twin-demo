@@ -8,6 +8,8 @@ from api.main import app
 from src.db.base import Base
 from src.db.session import get_db
 from src.digital_twin.assembly import assemble_and_store_twin
+from src.emr_pipeline.deidentify import known_identifier_strings
+from src.emr_pipeline.fhir_loader import discover_patient_bundles, load_patient_bundle
 from src.fusion_layer.formatting import embedding_id
 from src.fusion_layer.reasoning import store_hypothesis
 from src.governance.audit import log_audit_event
@@ -474,3 +476,73 @@ def test_search_endpoint_returns_400_for_unknown_field(client, seeded_twin):
 def test_search_endpoint_returns_400_when_no_operator_given(client, seeded_twin):
     response = client.get("/patients/search", params={"domain": "emr", "field": "diagnoses"})
     assert response.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# De-identification boundary: no raw Synthea identifier ever reaches an API response body.
+# Runs against the REAL data/processed/twin.db via a fresh TestClient with no
+# dependency_overrides -- the exact wiring any other HTTP client of the running API has -- not
+# the isolated per-test fixture every other test in this file uses. Matches the "run against real
+# data, check no real identifier leaked" convention already established in
+# tests/test_governance.py's test_phi_check_on_real_deidentified_emr_output_finds_no_actual_patient_identifiers,
+# but at the actual network-facing API boundary this query/trace layer added, rather than at
+# governance's own internal PHI-check module boundary.
+# ---------------------------------------------------------------------------
+
+
+def test_api_responses_never_leak_a_raw_patient_identifier_end_to_end():
+    """Every known real identifier (given/family name, phone, SSN, driver's license/passport
+    number, street address line, city, birth date) pulled from each of the 5 raw Synthea
+    bundles' pre-scrub Patient resource must never appear in any query/trace-layer response body,
+    for any real patient or hypothesis currently stored -- including on *another* patient's
+    page, not just checked against that patient's own identifiers.
+
+    One deliberate carve-out: each patient's own raw Synthea `Patient.id` (a synthetic record
+    UUID, not a HIPAA Safe-Harbor identifier category like name/SSN/DOB) is excluded from that
+    patient's own deny-list. `DigitalTwin.emr_source_id` intentionally stores, and
+    `/patient/{id}/trace/emr`'s `source_id` field intentionally serves, that exact value as a
+    provenance pointer (Phase 13) -- a deliberate, already-documented design choice (demo-
+    convention pairing across unrelated public datasets, not a real identity claim), distinct
+    from the real identifier categories this test otherwise enforces strictly.
+    """
+    deny_terms: set[str] = set()
+    source_ids: set[str] = set()
+    for bundle_path in discover_patient_bundles("data/raw/emr"):
+        raw = load_patient_bundle(bundle_path, "deny-term-scan", notes_dir="data/raw/emr_notes")
+        source_ids.add(raw.patient_id.lower())
+        deny_terms.update(term.lower() for term in known_identifier_strings(raw.demographics))
+    deny_terms -= source_ids  # the carve-out described above
+
+    real_client = TestClient(app)  # deliberately NOT the `client`/`db_session` fixtures above
+    patient_ids = real_client.get("/patients").json()["patient_ids"]
+    assert patient_ids  # sanity: the real demo database actually has patients to check
+
+    bodies: list[tuple[str, str]] = []
+    for patient_id in patient_ids:
+        for path in (
+            f"/patient/{patient_id}/full-twin",
+            f"/patient/{patient_id}/emr",
+            f"/patient/{patient_id}/genomic",
+            f"/patient/{patient_id}/wearable",
+            f"/patient/{patient_id}/hypotheses",
+            f"/patient/{patient_id}/audit-log",
+            f"/patient/{patient_id}/trace/emr",
+            f"/patient/{patient_id}/trace/genomic",
+            f"/patient/{patient_id}/trace/wearable",
+        ):
+            response = real_client.get(path)
+            assert response.status_code == 200
+            bodies.append((path, response.text))
+
+        for hypothesis in real_client.get(f"/patient/{patient_id}/hypotheses").json()["hypotheses"]:
+            path = f"/hypothesis/{hypothesis['id']}/sources"
+            response = real_client.get(path)
+            assert response.status_code == 200
+            bodies.append((path, response.text))
+
+    assert bodies  # sanity: actually checked something
+
+    for path, body in bodies:
+        lowered = body.lower()
+        for term in deny_terms:
+            assert term not in lowered, f"{path!r} response body contains a raw identifier: {term!r}"

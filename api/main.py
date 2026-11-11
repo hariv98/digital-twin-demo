@@ -28,6 +28,7 @@ from src.db.session import engine, get_db
 from src.digital_twin.retrieval import DOMAINS, get_twin, get_twin_domain, list_patient_ids, search_twins
 from src.fusion_layer.formatting import embedding_id
 from src.fusion_layer.retrieval import get_hypotheses_for_patient, get_hypothesis_sources
+from src.governance.redact import redact_source_file
 from src.governance.retrieval import PIPELINE_STAGE_BY_DOMAIN, get_audit_log_entries, get_audit_log_entries_for_stage
 from src.governance.time_display import relative_time
 
@@ -144,6 +145,12 @@ def get_hypotheses(patient_id: str, db: Session = Depends(get_db)):
 
 
 def _audit_entries(rows) -> list[AuditLogEntryResponse]:
+    """Builds the response shape for a batch of real AuditLogEntry rows. `source_file` goes
+    through redact_source_file() here, not at the point it's written (src.governance.audit) --
+    the raw path (e.g. Synthea's "{given}_{family}_{uuid}.json" EMR bundle naming, which embeds
+    a real name despite every structured field already being de-identified) stays faithfully
+    logged for genuine internal audit use; this is the boundary where it's about to leave the
+    system through a read endpoint instead."""
     return [
         AuditLogEntryResponse(
             id=row.id,
@@ -152,7 +159,7 @@ def _audit_entries(rows) -> list[AuditLogEntryResponse]:
             patient_id=row.patient_id,
             pipeline_stage=row.pipeline_stage,
             action=row.action,
-            source_file=row.source_file,
+            source_file=redact_source_file(row.source_file),
             pipeline_version=row.pipeline_version,
         )
         for row in rows
