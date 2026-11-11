@@ -155,6 +155,44 @@ def test_format_patient_summary_reads_clinically_not_statistically(db):
     assert str(twin.wearable_embedding) not in text
 
 
+_MISSING_DATA_MARKER = "MISSING-DATA-MARKER-must-never-reach-the-prompt"
+
+
+def test_format_patient_summary_never_includes_missing_data_flags(db):
+    """Missing-data flags (src/{emr,genomics,wearable}_pipeline/missing_data.py) are an
+    operational/governance signal about this twin's own data completeness, not clinical
+    evidence -- the five-fixes design decision was to keep them out of the Claude prompt
+    entirely. Confirms that by construction: a twin with a deliberately flagged,
+    distinctively-marked emr_missing_data never surfaces that marker in the formatted text
+    format_patient_summary()/format_cluster_summary() build (the only thing reasoning.py sends
+    to Claude)."""
+    twin = assemble_and_store_twin(
+        db,
+        patient_id="patient-1",
+        emr_embedding=[1.0] * 8,
+        emr_pipeline_version="emr-v0.1.0",
+        emr_summary=EMR_SUMMARY_A,
+        emr_missing_data={"missing": [_MISSING_DATA_MARKER], "flagged": True, "imputed": False},
+        genomic_embedding=[1.0] * 5,
+        genomic_pipeline_version="genomics-v0.1.0",
+        genomic_summary=GENOMIC_SUMMARY_A,
+        wearable_embedding=[1.0] * 4,
+        wearable_pipeline_version="wearable-v0.1.0",
+        wearable_summary=WEARABLE_SUMMARY_A,
+    )
+
+    patient_text = format_patient_summary(twin)
+    cluster_text = format_cluster_summary([twin], cluster_id=0)
+
+    assert _MISSING_DATA_MARKER not in patient_text
+    assert _MISSING_DATA_MARKER not in cluster_text
+    assert "missing_data" not in patient_text
+    assert "missing_data" not in cluster_text
+    # Sanity: the twin really does have this flag set, so an un-redacted implementation would
+    # have failed the assertions above.
+    assert twin.emr_missing_data["flagged"] is True
+
+
 def test_format_cluster_summary_includes_every_member_and_shared_clinical_terms(db):
     twin_a = _make_twin(db, "patient-1", 1.0, 1.0, 1.0, EMR_SUMMARY_A, GENOMIC_SUMMARY_A, WEARABLE_SUMMARY_A)
     twin_b = _make_twin(db, "patient-2", 1.1, 1.1, 1.1, EMR_SUMMARY_B, GENOMIC_SUMMARY_B, WEARABLE_SUMMARY_B)

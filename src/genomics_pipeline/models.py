@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -53,3 +53,6 @@ class GenomicPathwayProfile:
     pathway_names: list[str]  # fixed order, identical across all patients
     num_pcs: int
     embedding: np.ndarray  # (len(pathway_names) + num_pcs,)
+    # Set by run_genomics_pipeline() after construction (missing_data.py needs this sample's
+    # raw variant_table, not just the finished embedding) -- {} until then, never left unset.
+    missing_data: dict = field(default_factory=dict)

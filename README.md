@@ -177,6 +177,14 @@ already-computed, already-stored data.
   medications/symptoms by substring, `wearable` activation scores by range, `genomic`
   pathway_scores by name + range via an added `key` parameter); `400` for an unrecognized field or
   a missing/mismatched operator, not a silent empty result
+- `GET /demo/simulated-gaps` -- reads back the precomputed result of
+  `scripts/run_simulated_gap_demo.py` (see "Missing-data detection" below); `404` if that script
+  hasn't been run yet. Like every other endpoint here, this only ever reads already-written data
+  -- it never runs anything on request.
+
+Every full-twin/per-domain/trace response also carries `missing_data` (that domain's own
+missing-data detector output, `{"missing": [...], "flagged": bool, "imputed": false}` -- see
+"Missing-data detection" below); `None` for a twin assembled before that was tracked.
 
 Every timestamp in a response (`created_at`, audit log `timestamp`) is paired with its own
 `*_relative` string (e.g. `"2 months ago"`) -- Safe-Harbor-style display: the exact UTC value
@@ -185,6 +193,30 @@ stays available for genuine audit use, but a person-facing view defaults to the 
 None of the above endpoints require authentication -- same as every other endpoint in this
 project (see Known Issues in PROGRESS.md). Fine for a local, single-user demo; do not expose this
 API beyond localhost or a trusted network without adding access control first.
+
+### Missing-data detection
+
+Each Layer 1 pipeline (`src/{emr,genomics,wearable}_pipeline/missing_data.py`) flags structural
+gaps in its own domain's data -- no diagnosis/medication/symptom events extracted, a wearable
+session missing or untagged, a genomic sample's genotype calls missing -- and stores the result
+on the digital twin alongside (never inside) that domain's clinical summary, so it's never fed
+to the fusion layer's Claude prompt. `imputed` is always `false`: this is detection and flagging
+only, nothing here ever fills in a missing value.
+
+`scripts/run_simulated_gap_demo.py` demonstrates the mechanism works: it copies one real EMR
+bundle, one real wearable subject's folder, and the real genomics VCF into a throwaway temp
+directory, deliberately corrupts each copy (strips diagnoses/notes, deletes a session, zeroes
+out a genotype call), and re-runs each real pipeline against its own corrupted copy -- never
+against `data/raw/` or the real `data/processed/twin.db`. Run it yourself:
+
+```bash
+python scripts/run_simulated_gap_demo.py
+```
+
+Its result is written to `data/processed/simulated_gap_demo.json` (gitignored), served read-only
+via `GET /demo/simulated-gaps`, and rendered in the Streamlit UI's "Simulated Gaps Demo" tab
+behind an unmistakable "SIMULATED GAPS - demo only" banner -- never to be confused with a real
+patient's missing-data finding.
 
 ## Database
 

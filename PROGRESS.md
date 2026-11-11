@@ -2,14 +2,15 @@
 
 ## Current Phase
 
-Phase 13 -- Query/trace layer
+Phase 14 -- Missing-data detection
 
 ## Status
 
-Complete -- all 8 original phases, all four post-review refinements, and Phase 13 (query/trace
-layer, first of the five agreed fixes after Alembic) complete. Next up (per the agreed phase
-order): missing-data detection, a persisted cross-source identity-mapping table, a
-real-1000-Genomes-data attempt, and run-from-the-app actions behind an opt-in flag. See Next Steps.
+Complete -- all 8 original phases, all four post-review refinements, and Phases 13-14 (query/
+trace layer, missing-data detection -- the first two of the five agreed fixes after Alembic)
+complete. Next up (per the agreed phase order): a persisted cross-source identity-mapping table,
+a real-1000-Genomes-data attempt, and run-from-the-app actions behind an opt-in flag. See Next
+Steps.
 
 | Phase | Name | Status |
 |---|---|---|
@@ -27,6 +28,7 @@ real-1000-Genomes-data attempt, and run-from-the-app actions behind an opt-in fl
 | 11 | Deployment: Render Blueprint (refinement) | Complete |
 | 12 | Adopt Alembic for schema migrations (refinement) | Complete |
 | 13 | Query/trace layer (refinement) | Complete |
+| 14 | Missing-data detection (refinement) | Complete |
 
 ## Completed
 
@@ -889,6 +891,101 @@ exact UTC value rather than the Safe-Harbor-style relative-time display agreed w
          explicitly a cohort-wide search tool, documented as such in its own caption), not
          something this fix touches.
 
+**Phase 14 -- Missing-data detection**: second of the user's five requested fixes (phase order:
+Alembic, query/trace layer, missing-data -- done -- then identity mapping, then real genomics,
+then run-from-the-app). Per the user's spec: detection and flagging per pipeline; `imputed` is
+always `False` (flag only, never fill in a value); kept out of the Claude prompt; plus a
+gap-injection demo on simulated copies (never the real 5-patient data), displayed with a
+clearly-labeled "SIMULATED GAPS - demo only" marker
+- [x] `src/{emr,genomics,wearable}_pipeline/missing_data.py` (new, one per pipeline, same
+      per-pipeline convention as Phase 9's `summary.py` modules) -- each returns
+      `{"missing": [...], "flagged": bool, "imputed": False}`:
+      - EMR's `detect_missing_emr_data()`: no diagnosis/medication/symptom events extracted at
+        all, or no free-text clinical notes found.
+      - Wearable's `detect_missing_wearable_data()`: an entire expected session (Final/
+        Midterm 1/Midterm 2) missing for a subject, no event windows produced at all, or (per
+        session actually present) no tagged button-press events found -- already a documented,
+        expected condition for most "Final" sessions since Phase 2, now an explicit per-patient
+        flag instead of only general project-level prose.
+      - Genomics' `detect_missing_genomics_data()`: one or more missing (`NaN`) genotype calls
+        for a sample, counted against the variant table's total -- `vcf_loader.py` already
+        represents a missing call as `NaN` (its own docstring), this module only counts and
+        reports that, never fills one in.
+- [x] Wired into each pipeline's own `run_*_pipeline()` right where Phase 9's `summarize_*()` is
+      called: EMR's returned dict gained a `"missing_data"` key; `WearableProfile`/
+      `GenomicPathwayProfile` each gained a `missing_data: dict` field (defaulted to `{}`,
+      populated after construction -- detection needs each pipeline's own raw inputs, not just
+      the finished profile object, so it can't live inside `embedding.py`'s profile builders).
+- [x] `src/digital_twin/models.py` -- `DigitalTwin` gained `emr_missing_data`/
+      `genomic_missing_data`/`wearable_missing_data` (nullable JSON), deliberately separate
+      columns from `*_summary`, never read by `src/fusion_layer/formatting.py` (which only ever
+      reads `*_summary`) -- the "kept out of the Claude prompt" requirement enforced by
+      construction, not just convention, and confirmed by a new test
+      (`test_format_patient_summary_never_includes_missing_data_flags`) that plants a
+      distinctively-marked flagged value and asserts the marker never reaches the formatted
+      prompt text. Threaded through `assembly.py` (3 new optional kwargs, default `None`,
+      mirroring Phase 13's `*_source_id` pattern exactly) and `orchestrate.py`.
+      `src/digital_twin/retrieval.py`'s `get_twin_domain()` gained a `"missing_data"` key.
+      `migrations/versions/99afb947e9cf_...py` (generated via autogenerate against a copy of the
+      real DB, verified lossless on the copy first, then applied to the real
+      `data/processed/twin.db` for real -- same "test on a copy first" discipline as every prior
+      migration).
+- [x] `api/schemas.py`/`api/main.py` -- `DomainEmbedding`/`DomainResponse`/`DomainTraceResponse`
+      each gained a `missing_data: dict | None` field, populated everywhere `source_id` already
+      is (full-twin, per-domain, trace).
+- [x] `scripts/run_simulated_gap_demo.py` (new) -- the gap-injection demo: copies one real EMR
+      bundle (strips its Condition + DocumentReference entries), one real wearable subject's
+      folder (deletes one session subfolder outright), and the real VCF (corrupts one sample's
+      first-variant genotype call to `"./."`) into a throwaway temp directory, re-runs each real
+      pipeline against its own corrupted copy with its own isolated in-memory DB session (never
+      `db=None`, which would otherwise fall back to the real database -- see
+      `log_audit_event()`'s own docstring), and confirms each domain's detector actually fires on
+      the gap that was injected into it. Never touches `data/raw/` or the real
+      `data/processed/twin.db`. Writes its result to `data/processed/simulated_gap_demo.json`
+      (gitignored and dockerignored -- a locally-generated run artifact, not something to bake
+      into the image) with a top-level `"label": "SIMULATED GAPS - demo only"`. Run manually:
+      `python scripts/run_simulated_gap_demo.py`.
+- [x] `GET /demo/simulated-gaps` (new, read-only, same posture as every other endpoint -- it only
+      ever reads the one JSON file the script already wrote, never runs anything itself) -- 404
+      if the script hasn't been run yet.
+- [x] `app/main.py` -- each digital-twin domain panel gained a "⚠️ Data quality flags" box (only
+      shown when `missing_data.flagged` is true) right under its clinical summary, separate from
+      the Provenance expander; a new "Simulated Gaps Demo" top-level tab reads
+      `/demo/simulated-gaps` and renders it behind an unmistakable `st.error("🚧 SIMULATED GAPS -
+      demo only 🚧")` banner plus a caption restating it's never real patient data -- the
+      "clearly-labeled" display the user asked for.
+- [x] Backfilled all 5 real patients to a new version=3 twin (same positional demo-convention
+      pairing used since Phase 4; versions 1/2 and the 2 hypotheses citing version=1 untouched)
+      so the live demo actually reflects the new detector. Genuinely interesting real result,
+      not injected: EMR and genomics came back clean (`flagged: false`) for every real patient,
+      but wearable correctly flagged several real patients' "Final"/"Midterm 2" sessions as
+      having no tagged button-press events -- a real, previously-only-documented-in-prose gap in
+      the actual Wearable Exam Stress Dataset (see Phase 2's own completed notes), now surfaced
+      as an explicit, queryable flag instead of only PROGRESS.md text.
+- [x] Tests added across every layer: unit tests for all three `detect_missing_*_data()`
+      functions (every flag condition, and the "flags nothing" clean case) in each pipeline's own
+      test file; an end-to-end assertion that every real pipeline run sets `missing_data` on its
+      output; `tests/test_digital_twin.py`/`test_digital_twin_orchestrate.py` -- threading
+      through assembly/orchestration; `tests/test_fusion_layer.py` -- the prompt-exclusion
+      guarantee described above; `tests/test_api.py` -- `missing_data` in every relevant
+      endpoint's shape/isolation checks, plus `/demo/simulated-gaps`'s 404/200 behavior (via
+      `monkeypatch` on `api.main.SIMULATED_GAP_DEMO_PATH`, not depending on real repo state);
+      `tests/test_simulated_gap_demo.py` (new) -- runs the real gap-injection script end-to-end
+      (no mocking, same convention as every other pipeline test) and confirms every domain's
+      detector fires on its injected gap; `tests/test_app_ui.py` -- the Simulated Gaps Demo tab's
+      clear labeling and its "not run yet" message, via the same monkeypatched-`requests.get`
+      `AppTest` harness Phase 13 introduced.
+- [x] Verified end-to-end in Docker across the established 3-scenario convention (schema-
+      affecting change): baked-in DB with no volume mount (`missing_data` correct for a real
+      patient, including the real wearable flag; `/demo/simulated-gaps` correctly 404s since the
+      demo JSON isn't baked into the image -- `.dockerignore` gained an explicit exclusion for
+      it, the same way `twin.db` has a deliberate, separate exception); `docker compose up`'s
+      volume-mounted DB (same `missing_data` check, plus `/demo/simulated-gaps` now correctly
+      200s since the host's locally-generated file is visible through the volume); a genuinely
+      fresh `DATABASE_URL` with no existing file (confirmed all three migrations now run in
+      order from the log output -- baseline, then `source_id` columns, then `missing_data`
+      columns).
+
 ## Test Status
 
 Verified in both environments:
@@ -1182,6 +1279,32 @@ See Phase 13 completed notes above for what the two new tests actually found (a 
 `source_file` PHI leak, a real cross-patient summary leak in the Hypotheses tab) and how each was
 fixed.
 
+**Phase 14 -- Missing-data detection (2026-11-10)**, 26 new tests across six files (4 in
+`test_emr_pipeline.py`, 4 in `test_wearable_pipeline.py`, 3 in `test_genomics_pipeline.py`, 2 in
+`test_digital_twin.py`/`test_digital_twin_orchestrate.py` combined, 1 in `test_fusion_layer.py`,
+6 in `test_api.py`, 2 in `tests/test_simulated_gap_demo.py` (new file), 4 in `test_app_ui.py`):
+
+Local venv:
+```
+198 passed, 1 warning in 228.63s (0:03:48)
+```
+
+Docker (`docker compose build` then `docker compose run --rm app pytest -q`):
+```
+198 passed in 463.61s (0:07:43)
+```
+
+All 198 tests, across all thirteen test files, pass in both environments. Verified end-to-end in
+Docker across the established 3-scenario convention (schema-affecting change) -- see Phase 14
+completed notes above for the full detail.
+
+Also verified end-to-end outside pytest: ran `scripts/run_simulated_gap_demo.py` for real --
+all three domains' detectors correctly flagged their injected gap (confirmed via `curl` against
+the real local API too, not just the script's own printed output). Backfilled all 5 real
+patients to a new version=3 twin so `data/processed/twin.db` reflects the new detector; row
+counts confirmed (15 `digital_twins` rows now: 5 patients x 3 versions; still 2 `hypotheses`,
+untouched, still citing version=1 embeddings).
+
 ## Known Issues / Blockers
 
 - The EMR, wearable, and genomics source datasets have **disjoint patient ID spaces** (Synthea
@@ -1259,7 +1382,11 @@ fixed.
   Treat the score as illustrative of the architecture, not a validated pain measure.
 - Event-window segmentation falls back to session start/end when a session has no tags.csv
   entries (most "Final" sessions do); only some "Midterm 1"/"Midterm 2" sessions have real
-  button-press-tagged events.
+  button-press-tagged events. **Now explicitly surfaced (Phase 14):** this exact condition is
+  one of `detect_missing_wearable_data()`'s flags, and the real backfill against all 5 patients
+  confirmed it fires for real -- several real patients' "Final"/"Midterm 2" sessions are flagged
+  as having no tagged events, queryable via `missing_data` on the wearable domain instead of
+  only this paragraph.
 - **Resolved (Phase 12):** this project now uses Alembic for every schema change; a populated
   SQLite table can be altered via migration (batch mode) rather than needing a manual drop-and-
   recreate. Historical note, kept for context: adding the Phase 9 `emr_summary`/`genomic_summary`/
@@ -1325,11 +1452,16 @@ fixed.
   expanders, resolved hypothesis sources). Authentication is still explicitly out of scope for all
   of this (documented limitation, no API keys added) -- unauthenticated read access to this data
   is only acceptable for a local/trusted-network demo, same caveat as every pre-existing endpoint.
-- Next up, per the plan agreed with the user (phase order: Alembic, then query/trace layer -- both
-  done -- then missing-data detection, then the identity-mapping table, then a
-  real-1000-Genomes-data attempt, then run-from-the-app actions): per-pipeline missing-data
-  detection and flagging (`imputed` always `False`, kept out of the Claude prompt, a
-  simulated-gap demo on copied fixtures, not the real 5-patient data); a persisted, append-only,
+- **Done (Phase 14).** Per-pipeline missing-data detection and flagging is live
+  (`src/{emr,genomics,wearable}_pipeline/missing_data.py`, `imputed` always `False`, kept out of
+  the Claude prompt by construction, verified by a dedicated test), surfaced via
+  `missing_data` on every domain endpoint and a "Data quality flags" box per domain panel in the
+  UI, plus a gap-injection demo on copied fixtures (`scripts/run_simulated_gap_demo.py`, never
+  the real 5-patient data) displayed behind a clearly-labeled "SIMULATED GAPS - demo only" banner
+  via `GET /demo/simulated-gaps` and the UI's "Simulated Gaps Demo" tab.
+- Next up, per the plan agreed with the user (phase order: Alembic, query/trace layer,
+  missing-data -- all three done -- then the identity-mapping table, then a
+  real-1000-Genomes-data attempt, then run-from-the-app actions): a persisted, append-only,
   audit-logged `patient_id`/`emr_patient_id`/`wearable_subject_id`/`genomic_sample_id`/
   `mapping_method`/`mapped_by`/`mapped_at` table replacing the current ad hoc positional pairing
   (`mapping_method="demo-convention"` for the existing pairing, with prominent language that the

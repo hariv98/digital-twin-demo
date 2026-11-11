@@ -1,3 +1,4 @@
+import pandas as pd
 import pytest
 
 from src.genomics_pipeline.annotation import annotate_variants
@@ -9,6 +10,7 @@ from src.genomics_pipeline.gwas import (
     run_pca,
     write_synthetic_phenotype,
 )
+from src.genomics_pipeline.missing_data import detect_missing_genomics_data
 from src.genomics_pipeline.pathway_aggregation import run_pathway_enrichment
 from src.genomics_pipeline.pipeline import run_genomics_pipeline
 from src.genomics_pipeline.summary import summarize_pathway_profile
@@ -110,3 +112,39 @@ def test_summarize_pathway_profile_labels_every_pathway_by_name(profiles, index)
     for i, name in enumerate(profile.pathway_names):
         assert summary["pathway_scores"][name] == pytest.approx(float(profile.embedding[i]))
     assert len(summary["ancestry_pcs"]) == profile.num_pcs
+
+
+# ---------------------------------------------------------------------------
+# missing_data.py -- detection and flagging, never imputation (imputed is always False)
+# ---------------------------------------------------------------------------
+
+
+def test_detect_missing_genomics_data_flags_missing_genotype_calls():
+    variant_table = pd.DataFrame({"HG00096": [0.0, float("nan"), 2.0], "HG00097": [1.0, 1.0, 1.0]})
+
+    result = detect_missing_genomics_data("HG00096", variant_table)
+
+    assert result == {
+        "missing": ["1 of 3 variant genotype calls missing for this sample"],
+        "flagged": True,
+        "imputed": False,
+    }
+
+
+def test_detect_missing_genomics_data_flags_nothing_when_every_call_present():
+    variant_table = pd.DataFrame({"HG00096": [0.0, 1.0, 2.0]})
+
+    result = detect_missing_genomics_data("HG00096", variant_table)
+
+    assert result == {"missing": [], "flagged": False, "imputed": False}
+
+
+@pytest.mark.parametrize("index", range(5))
+def test_run_genomics_pipeline_sets_missing_data_on_every_profile(profiles, index):
+    """End-to-end, real pipeline output: every profile carries a missing_data dict, always with
+    imputed=False (detection/flagging only, this project never fills in a missing genotype
+    call). This demo's hand-crafted VCF has no missing calls, so flagged is False here -- see
+    scripts/run_simulated_gap_demo.py for a deliberately corrupted copy that does trigger it."""
+    missing_data = profiles[index].missing_data
+    assert set(missing_data.keys()) == {"missing", "flagged", "imputed"}
+    assert missing_data["imputed"] is False

@@ -138,8 +138,10 @@ def test_domain_filtered_retrieval_returns_only_requested_domain(db):
         "embedding",
         "summary",
         "source_id",
+        "missing_data",
     }
     assert genomic_only["source_id"] is None  # _twin_v1() doesn't pass one
+    assert genomic_only["missing_data"] is None  # _twin_v1() doesn't pass one
 
     emr_only = get_twin_domain(db, PATIENT_ID, "emr")
     assert emr_only["embedding"] == [1.0, 2.0, 3.0]
@@ -173,6 +175,33 @@ def test_domain_filtered_retrieval_includes_source_id_when_recorded(db):
     assert get_twin_domain(db, PATIENT_ID, "emr")["source_id"] == "synthea-uuid-123"
     assert get_twin_domain(db, PATIENT_ID, "genomic")["source_id"] == "HG00096"
     assert get_twin_domain(db, PATIENT_ID, "wearable")["source_id"] == "S1"
+
+
+def test_domain_filtered_retrieval_includes_missing_data_when_recorded(db):
+    emr_missing = {"missing": ["no free-text clinical notes found"], "flagged": True, "imputed": False}
+    genomic_missing = {"missing": [], "flagged": False, "imputed": False}
+    wearable_missing = {"missing": ["missing session(s): Midterm 2"], "flagged": True, "imputed": False}
+
+    assemble_and_store_twin(
+        db,
+        patient_id=PATIENT_ID,
+        emr_embedding=np.array([1.0, 2.0, 3.0]),
+        emr_pipeline_version="emr-v0.1.0",
+        emr_summary=EMR_SUMMARY_V1,
+        emr_missing_data=emr_missing,
+        genomic_embedding=np.array([4.0, 5.0]),
+        genomic_pipeline_version="genomics-v0.1.0",
+        genomic_summary=GENOMIC_SUMMARY_V1,
+        genomic_missing_data=genomic_missing,
+        wearable_embedding=np.array([6.0, 7.0, 8.0, 9.0]),
+        wearable_pipeline_version="wearable-v0.1.0",
+        wearable_summary=WEARABLE_SUMMARY_V1,
+        wearable_missing_data=wearable_missing,
+    )
+
+    assert get_twin_domain(db, PATIENT_ID, "emr")["missing_data"] == emr_missing
+    assert get_twin_domain(db, PATIENT_ID, "genomic")["missing_data"] == genomic_missing
+    assert get_twin_domain(db, PATIENT_ID, "wearable")["missing_data"] == wearable_missing
 
 
 def test_domain_filtered_retrieval_rejects_unknown_domain(db):

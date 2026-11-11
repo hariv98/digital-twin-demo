@@ -19,6 +19,7 @@ class DomainEmbedding(BaseModel):
     embedding: list[float]
     summary: dict
     source_id: str | None
+    missing_data: dict | None
 
 
 class FullTwinResponse(BaseModel):
@@ -41,7 +42,10 @@ class DomainResponse(BaseModel):
     has no field that could carry another domain's data -- there's no way to construct this
     model with EMR/genomic/wearable data mixed together. `source_id` is the raw EMR/genomics/
     wearable source-dataset ID this domain's data actually came from (None for a twin assembled
-    before that was recorded, or assembled without one -- see DigitalTwin.{domain}_source_id)."""
+    before that was recorded, or assembled without one -- see DigitalTwin.{domain}_source_id).
+    `missing_data` is that domain's own missing-data detector output (`{"missing": [...],
+    "flagged": bool, "imputed": False}` -- see src/{emr,genomics,wearable}_pipeline/
+    missing_data.py; None under the same conditions as `source_id`)."""
 
     patient_id: str
     version: int
@@ -50,6 +54,7 @@ class DomainResponse(BaseModel):
     embedding: list[float]
     summary: dict
     source_id: str | None
+    missing_data: dict | None
 
 
 class HypothesisResponse(BaseModel):
@@ -111,6 +116,7 @@ class DomainTraceResponse(BaseModel):
     embedding_id: str
     summary: dict
     source_id: str | None
+    missing_data: dict | None
     audit_log: list[AuditLogEntryResponse]
 
 
@@ -158,3 +164,17 @@ class SearchResponse(BaseModel):
     domain: str
     field: str
     matches: list[SearchMatch]
+
+
+class SimulatedGapDemoResponse(BaseModel):
+    """GET /demo/simulated-gaps -- reads back the precomputed result of
+    scripts/run_simulated_gap_demo.py (a gap-injection demo run offline, against throwaway
+    copies of fixture data, never the real 5-patient twin.db -- see that script's own
+    docstring). This endpoint only ever reads that one already-written JSON file; like every
+    other endpoint in this API, it never runs a pipeline on request. `label` is always the
+    literal string "SIMULATED GAPS - demo only", so a client can neither mistake this for a
+    real patient's missing-data finding nor render it without that qualifier."""
+
+    label: str
+    generated_at: str
+    domains: dict

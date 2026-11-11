@@ -59,17 +59,23 @@ def test_orchestrate_twin_for_patient_end_to_end(db):
     # produced this domain -- those pipelines log their own audit entries under this raw
     # source ID, not under the twin's own patient_id (see src/governance/retrieval.py).
     assert twin.emr_source_id == EMR_PATIENT_ID
+    assert set(twin.emr_missing_data.keys()) == {"missing", "flagged", "imputed"}
+    assert twin.emr_missing_data["imputed"] is False
 
     assert twin.wearable_pipeline_version == WEARABLE_PIPELINE_VERSION
     assert len(twin.wearable_embedding) == WEARABLE_EMBEDDING_DIM
     assert twin.wearable_summary["interpretation"]
     assert twin.wearable_summary["num_windows"] > 0
     assert twin.wearable_source_id == WEARABLE_SUBJECT_ID
+    assert set(twin.wearable_missing_data.keys()) == {"missing", "flagged", "imputed"}
+    assert twin.wearable_missing_data["imputed"] is False
 
     assert twin.genomic_pipeline_version == GENOMICS_PIPELINE_VERSION
     assert len(twin.genomic_embedding) > 0
     assert twin.genomic_summary["pathway_scores"]  # named, not just anonymous vector positions
     assert twin.genomic_source_id == GENOMIC_SAMPLE_ID
+    assert set(twin.genomic_missing_data.keys()) == {"missing", "flagged", "imputed"}
+    assert twin.genomic_missing_data["imputed"] is False
 
     # Round-trip through storage/retrieval, not just the in-memory object returned above.
     fetched = get_twin(db, "patient-1")
@@ -83,3 +89,6 @@ def test_orchestrate_twin_for_patient_end_to_end(db):
     assert fetched.emr_source_id == EMR_PATIENT_ID
     assert fetched.wearable_source_id == WEARABLE_SUBJECT_ID
     assert fetched.genomic_source_id == GENOMIC_SAMPLE_ID
+    assert fetched.emr_missing_data == twin.emr_missing_data
+    assert fetched.wearable_missing_data == twin.wearable_missing_data
+    assert fetched.genomic_missing_data == twin.genomic_missing_data

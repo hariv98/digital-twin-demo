@@ -9,6 +9,7 @@ env/
 *.sqlite
 *.sqlite3
 data/processed/*.db
+data/processed/simulated_gap_demo.json
 .pytest_cache/
 .coverage
 htmlcov/

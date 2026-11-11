@@ -52,6 +52,13 @@ class DigitalTwin(Base):
     # assemble_and_store_twin() (most tests; any caller that isn't orchestrate.py) has no real
     # source ID to record, and a twin assembled before this column existed has none either.
     emr_source_id = Column(String, nullable=True)
+    # src/emr_pipeline/missing_data.py's detect_missing_emr_data() output:
+    # {"missing": [...], "flagged": bool, "imputed": False}. Deliberately a column separate from
+    # emr_summary, never read by src/fusion_layer/formatting.py (which only ever reads
+    # *_summary) -- a missing-data flag is an operational/governance signal about this twin's
+    # own data completeness, not clinical evidence to feed the fusion layer's prompt. Nullable:
+    # a twin assembled before this column existed, or assembled without one, has none.
+    emr_missing_data = Column(JSON, nullable=True)
 
     genomic_pipeline_version = Column(String, nullable=False)
     genomic_embedding = Column(JSON, nullable=False)  # list[float] -- genomic pathway profile
@@ -61,6 +68,9 @@ class DigitalTwin(Base):
     # The VCF sample column (orchestrate.py's `genomic_sample_id`) this domain's data came
     # from -- see emr_source_id's comment above, same rationale, same nullability.
     genomic_source_id = Column(String, nullable=True)
+    # src/genomics_pipeline/missing_data.py's detect_missing_genomics_data() output -- see
+    # emr_missing_data's comment above, same shape, same rationale, same nullability.
+    genomic_missing_data = Column(JSON, nullable=True)
 
     wearable_pipeline_version = Column(String, nullable=False)
     wearable_embedding = Column(JSON, nullable=False)  # list[float] -- wearable physiological profile
@@ -71,3 +81,6 @@ class DigitalTwin(Base):
     # domain's data came from -- see emr_source_id's comment above, same rationale, same
     # nullability.
     wearable_source_id = Column(String, nullable=True)
+    # src/wearable_pipeline/missing_data.py's detect_missing_wearable_data() output -- see
+    # emr_missing_data's comment above, same shape, same rationale, same nullability.
+    wearable_missing_data = Column(JSON, nullable=True)

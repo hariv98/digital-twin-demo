@@ -1,9 +1,12 @@
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+import api.main as api_main
 from api.main import app
 from src.db.base import Base
 from src.db.session import get_db
@@ -30,6 +33,10 @@ WEARABLE_SUMMARY = {
 EMR_SOURCE_ID = "synthea-uuid-test-123"
 GENOMIC_SOURCE_ID = "HG00096"
 WEARABLE_SOURCE_ID = "S1"
+
+EMR_MISSING_DATA = {"missing": ["no free-text clinical notes found"], "flagged": True, "imputed": False}
+GENOMIC_MISSING_DATA = {"missing": [], "flagged": False, "imputed": False}
+WEARABLE_MISSING_DATA = {"missing": ["missing session(s): Midterm 2"], "flagged": True, "imputed": False}
 
 
 @pytest.fixture
@@ -78,14 +85,17 @@ def seeded_twin(db_session):
         emr_pipeline_version="emr-v0.1.0",
         emr_summary=EMR_SUMMARY,
         emr_source_id=EMR_SOURCE_ID,
+        emr_missing_data=EMR_MISSING_DATA,
         genomic_embedding=GENOMIC_EMBEDDING,
         genomic_pipeline_version="genomics-v0.1.0",
         genomic_summary=GENOMIC_SUMMARY,
         genomic_source_id=GENOMIC_SOURCE_ID,
+        genomic_missing_data=GENOMIC_MISSING_DATA,
         wearable_embedding=WEARABLE_EMBEDDING,
         wearable_pipeline_version="wearable-v0.1.0",
         wearable_summary=WEARABLE_SUMMARY,
         wearable_source_id=WEARABLE_SOURCE_ID,
+        wearable_missing_data=WEARABLE_MISSING_DATA,
     )
 
 
@@ -143,16 +153,19 @@ def test_full_twin_returns_200_with_correctly_shaped_data(client, seeded_twin):
     assert data["version"] == 1
     assert data["created_at_relative"]  # non-empty; exact wording isn't this test's concern
 
-    for domain_key, embedding, pipeline_version, summary, source_id in (
-        ("emr", EMR_EMBEDDING, "emr-v0.1.0", EMR_SUMMARY, EMR_SOURCE_ID),
-        ("genomic", GENOMIC_EMBEDDING, "genomics-v0.1.0", GENOMIC_SUMMARY, GENOMIC_SOURCE_ID),
-        ("wearable", WEARABLE_EMBEDDING, "wearable-v0.1.0", WEARABLE_SUMMARY, WEARABLE_SOURCE_ID),
+    for domain_key, embedding, pipeline_version, summary, source_id, missing_data in (
+        ("emr", EMR_EMBEDDING, "emr-v0.1.0", EMR_SUMMARY, EMR_SOURCE_ID, EMR_MISSING_DATA),
+        ("genomic", GENOMIC_EMBEDDING, "genomics-v0.1.0", GENOMIC_SUMMARY, GENOMIC_SOURCE_ID, GENOMIC_MISSING_DATA),
+        ("wearable", WEARABLE_EMBEDDING, "wearable-v0.1.0", WEARABLE_SUMMARY, WEARABLE_SOURCE_ID, WEARABLE_MISSING_DATA),
     ):
-        assert set(data[domain_key].keys()) == {"pipeline_version", "embedding", "summary", "source_id"}
+        assert set(data[domain_key].keys()) == {
+            "pipeline_version", "embedding", "summary", "source_id", "missing_data",
+        }
         assert data[domain_key]["embedding"] == embedding
         assert data[domain_key]["pipeline_version"] == pipeline_version
         assert data[domain_key]["summary"] == summary
         assert data[domain_key]["source_id"] == source_id
+        assert data[domain_key]["missing_data"] == missing_data
 
 
 def test_full_twin_returns_404_for_unknown_patient(client):
@@ -166,15 +179,16 @@ def test_full_twin_returns_404_for_unknown_patient(client):
 
 
 @pytest.mark.parametrize(
-    "domain,expected_embedding,expected_pipeline_version,expected_summary,expected_source_id",
+    "domain,expected_embedding,expected_pipeline_version,expected_summary,expected_source_id,expected_missing_data",
     [
-        ("emr", EMR_EMBEDDING, "emr-v0.1.0", EMR_SUMMARY, EMR_SOURCE_ID),
-        ("genomic", GENOMIC_EMBEDDING, "genomics-v0.1.0", GENOMIC_SUMMARY, GENOMIC_SOURCE_ID),
-        ("wearable", WEARABLE_EMBEDDING, "wearable-v0.1.0", WEARABLE_SUMMARY, WEARABLE_SOURCE_ID),
+        ("emr", EMR_EMBEDDING, "emr-v0.1.0", EMR_SUMMARY, EMR_SOURCE_ID, EMR_MISSING_DATA),
+        ("genomic", GENOMIC_EMBEDDING, "genomics-v0.1.0", GENOMIC_SUMMARY, GENOMIC_SOURCE_ID, GENOMIC_MISSING_DATA),
+        ("wearable", WEARABLE_EMBEDDING, "wearable-v0.1.0", WEARABLE_SUMMARY, WEARABLE_SOURCE_ID, WEARABLE_MISSING_DATA),
     ],
 )
 def test_domain_endpoint_returns_200_with_correctly_shaped_data(
-    client, seeded_twin, domain, expected_embedding, expected_pipeline_version, expected_summary, expected_source_id
+    client, seeded_twin, domain, expected_embedding, expected_pipeline_version, expected_summary,
+    expected_source_id, expected_missing_data,
 ):
     response = client.get(f"/patient/patient-test/{domain}")
     assert response.status_code == 200
@@ -188,6 +202,7 @@ def test_domain_endpoint_returns_200_with_correctly_shaped_data(
         "embedding",
         "summary",
         "source_id",
+        "missing_data",
     }
     assert data["patient_id"] == "patient-test"
     assert data["version"] == 1
@@ -196,10 +211,11 @@ def test_domain_endpoint_returns_200_with_correctly_shaped_data(
     assert data["embedding"] == expected_embedding
     assert data["summary"] == expected_summary
     assert data["source_id"] == expected_source_id
+    assert data["missing_data"] == expected_missing_data
 
 
 @pytest.mark.parametrize(
-    "domain,other_embeddings,other_pipeline_versions,other_summaries,other_source_ids",
+    "domain,other_embeddings,other_pipeline_versions,other_summaries,other_source_ids,other_missing_data_values",
     [
         (
             "emr",
@@ -207,6 +223,7 @@ def test_domain_endpoint_returns_200_with_correctly_shaped_data(
             ["genomics-v0.1.0", "wearable-v0.1.0"],
             [GENOMIC_SUMMARY, WEARABLE_SUMMARY],
             [GENOMIC_SOURCE_ID, WEARABLE_SOURCE_ID],
+            [GENOMIC_MISSING_DATA, WEARABLE_MISSING_DATA],
         ),
         (
             "genomic",
@@ -214,6 +231,7 @@ def test_domain_endpoint_returns_200_with_correctly_shaped_data(
             ["emr-v0.1.0", "wearable-v0.1.0"],
             [EMR_SUMMARY, WEARABLE_SUMMARY],
             [EMR_SOURCE_ID, WEARABLE_SOURCE_ID],
+            [EMR_MISSING_DATA, WEARABLE_MISSING_DATA],
         ),
         (
             "wearable",
@@ -221,14 +239,19 @@ def test_domain_endpoint_returns_200_with_correctly_shaped_data(
             ["emr-v0.1.0", "genomics-v0.1.0"],
             [EMR_SUMMARY, GENOMIC_SUMMARY],
             [EMR_SOURCE_ID, GENOMIC_SOURCE_ID],
+            [EMR_MISSING_DATA, GENOMIC_MISSING_DATA],
         ),
     ],
 )
 def test_domain_endpoint_never_includes_other_domains(
-    client, seeded_twin, domain, other_embeddings, other_pipeline_versions, other_summaries, other_source_ids
+    client, seeded_twin, domain, other_embeddings, other_pipeline_versions, other_summaries,
+    other_source_ids, other_missing_data_values,
 ):
     response = client.get(f"/patient/patient-test/{domain}")
     data = response.json()
+
+    for other_missing_data in other_missing_data_values:
+        assert data["missing_data"] != other_missing_data
 
     # No key named after another domain (e.g. the /emr response has no "genomic"/"wearable" key).
     for other_domain in {"emr", "genomic", "wearable"} - {domain}:
@@ -375,6 +398,7 @@ def test_trace_endpoint_returns_domain_data_joined_with_that_domains_audit_rows(
     assert data["source_id"] == EMR_SOURCE_ID
     assert data["embedding_id"] == embedding_id("patient-test", 1, "emr")
     assert data["summary"] == EMR_SUMMARY
+    assert data["missing_data"] == EMR_MISSING_DATA
     assert len(data["audit_log"]) == 1
     assert data["audit_log"][0]["pipeline_stage"] == "emr_pipeline"
     assert data["audit_log"][0]["source_file"] == "patient.json"
@@ -401,6 +425,7 @@ def test_trace_endpoint_returns_empty_audit_log_when_no_source_id_recorded(clien
     assert response.status_code == 200
     data = response.json()
     assert data["source_id"] is None
+    assert data["missing_data"] is None
     assert data["audit_log"] == []
 
 
@@ -546,3 +571,35 @@ def test_api_responses_never_leak_a_raw_patient_identifier_end_to_end():
         lowered = body.lower()
         for term in deny_terms:
             assert term not in lowered, f"{path!r} response body contains a raw identifier: {term!r}"
+
+
+# ---------------------------------------------------------------------------
+# GET /demo/simulated-gaps -- reads back scripts/run_simulated_gap_demo.py's precomputed
+# result; never runs anything itself, same read-only posture as every other endpoint.
+# ---------------------------------------------------------------------------
+
+
+def test_simulated_gap_demo_endpoint_returns_404_when_not_yet_run(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(api_main, "SIMULATED_GAP_DEMO_PATH", tmp_path / "does-not-exist.json")
+    response = client.get("/demo/simulated-gaps")
+    assert response.status_code == 404
+
+
+def test_simulated_gap_demo_endpoint_returns_the_precomputed_labeled_result(client, monkeypatch, tmp_path):
+    demo_path = tmp_path / "simulated_gap_demo.json"
+    payload = {
+        "label": "SIMULATED GAPS - demo only",
+        "generated_at": "2026-01-01T00:00:00+00:00",
+        "domains": {
+            "emr": {
+                "missing_data": {"missing": ["no diagnosis events extracted"], "flagged": True, "imputed": False},
+                "injected_gap": "Condition entries removed from a copy",
+            }
+        },
+    }
+    demo_path.write_text(json.dumps(payload))
+    monkeypatch.setattr(api_main, "SIMULATED_GAP_DEMO_PATH", demo_path)
+
+    response = client.get("/demo/simulated-gaps")
+    assert response.status_code == 200
+    assert response.json() == payload

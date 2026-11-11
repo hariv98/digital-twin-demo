@@ -14,6 +14,7 @@ from src.genomics_pipeline.gwas import (
     run_pca,
     write_synthetic_phenotype,
 )
+from src.genomics_pipeline.missing_data import detect_missing_genomics_data
 from src.genomics_pipeline.models import GenomicPathwayProfile
 from src.genomics_pipeline.pathway_aggregation import run_pathway_enrichment
 from src.genomics_pipeline.vcf_loader import discover_vcf, load_samples, load_variant_table
@@ -65,6 +66,8 @@ def run_genomics_pipeline(
         )
         for sample in samples
     ]
+    for profile, sample in zip(profiles, samples):
+        profile.missing_data = detect_missing_genomics_data(sample, variant_table)
 
     for sample in samples:
         log_audit_event(

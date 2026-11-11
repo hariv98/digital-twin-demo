@@ -155,6 +155,11 @@ def _route(path: str, selected_patient_id: str) -> MagicMock:
     if path == f"/hypothesis/{HYPOTHESIS_ID}/sources":
         return _fake_response(200, HYPOTHESIS_SOURCES_RESPONSE)
 
+    if path == "/demo/simulated-gaps":
+        # Not this test's concern (see test_app_ui.py's own gap-demo tests) -- a 404 here just
+        # means "demo hasn't been run yet", a normal, already-handled case for this tab.
+        return _fake_response(404, {"detail": "not run yet"})
+
     raise AssertionError(f"Unexpected path requested by the UI: {path!r}")
 
 
@@ -217,3 +222,46 @@ def test_selecting_the_other_patient_shows_their_data_not_the_firsts(run_app_as)
     assert B_DIAGNOSIS_MARKER in text
     assert A_DIAGNOSIS_MARKER not in text
     assert PATIENT_A in text  # still cited, still not shown in clinical detail
+
+
+# ---------------------------------------------------------------------------
+# Simulated Gaps Demo tab
+# ---------------------------------------------------------------------------
+
+
+SIMULATED_GAP_DEMO_PAYLOAD = {
+    "label": "SIMULATED GAPS - demo only",
+    "generated_at": "2026-01-01T00:00:00+00:00",
+    "domains": {
+        "emr": {
+            "missing_data": {"missing": ["no diagnosis events extracted"], "flagged": True, "imputed": False},
+            "injected_gap": "Condition entries removed from a copy",
+        },
+    },
+}
+
+
+def test_simulated_gap_demo_tab_shows_the_clear_demo_only_label(monkeypatch):
+    def fake_get(url, *args, **kwargs):
+        path = url[len("http://localhost:8000"):]
+        if path == "/demo/simulated-gaps":
+            return _fake_response(200, SIMULATED_GAP_DEMO_PAYLOAD)
+        return _route(path, PATIENT_A)
+
+    monkeypatch.setattr("requests.get", fake_get)
+    at = AppTest.from_file(_APP_PATH)
+    at.run(timeout=30)
+    assert not at.exception, at.exception
+
+    text = _all_rendered_text(at)
+    errors = [e.value for tab in at.tabs for e in tab.error]
+    assert any("SIMULATED GAPS - demo only" in e for e in errors)
+    assert "Condition entries removed from a copy" in text
+    assert "no diagnosis events extracted" in text
+
+
+def test_simulated_gap_demo_tab_shows_a_helpful_message_when_not_yet_run(run_app_as):
+    # The shared fake router (_route) already returns a 404 for /demo/simulated-gaps.
+    at = run_app_as(PATIENT_A)
+    text = _all_rendered_text(at)
+    assert "hasn't been run yet" in text

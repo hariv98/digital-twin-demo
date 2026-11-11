@@ -8,7 +8,8 @@ from src.emr_pipeline.deidentify import (
 )
 from src.emr_pipeline.embedding import EMBEDDING_DIM
 from src.emr_pipeline.fhir_loader import discover_patient_bundles, load_patient_bundle
-from src.emr_pipeline.models import ClinicalEvent
+from src.emr_pipeline.missing_data import detect_missing_emr_data
+from src.emr_pipeline.models import ClinicalEvent, ClinicalNote
 from src.emr_pipeline.pipeline import run_emr_pipeline_for_patient
 from src.emr_pipeline.summary import summarize_clinical_events
 
@@ -127,3 +128,42 @@ def test_run_emr_pipeline_for_patient_includes_labeled_clinical_summary(pipeline
     )
     for result in pipeline_results:
         assert set(result["clinical_summary"].keys()) == {"diagnoses", "medications", "symptoms"}
+
+
+# ---------------------------------------------------------------------------
+# missing_data.py -- detection and flagging, never imputation (imputed is always False)
+# ---------------------------------------------------------------------------
+
+
+def test_detect_missing_emr_data_flags_each_absent_event_type_and_no_notes():
+    timeline = [ClinicalEvent("p1", "v1", "medication", "Metformin", source="structured")]
+
+    result = detect_missing_emr_data(timeline, notes=[])
+
+    assert result["flagged"] is True
+    assert result["imputed"] is False
+    assert "no diagnosis events extracted" in result["missing"]
+    assert "no symptom events extracted" in result["missing"]
+    assert "no medication events extracted" not in result["missing"]  # one medication IS present
+    assert "no free-text clinical notes found" in result["missing"]
+
+
+def test_detect_missing_emr_data_flags_nothing_when_everything_present():
+    timeline = [
+        ClinicalEvent("p1", "v1", "diagnosis", "Essential hypertension (disorder)", source="structured"),
+        ClinicalEvent("p1", "v1", "medication", "Metformin", source="structured"),
+        ClinicalEvent("p1", "v1", "symptom", "back pain", source="note"),
+    ]
+    notes = [ClinicalNote(patient_id="p1", pipeline_version="v1", date=None, text="some note text")]
+
+    result = detect_missing_emr_data(timeline, notes)
+
+    assert result == {"missing": [], "flagged": False, "imputed": False}
+
+
+def test_run_emr_pipeline_for_patient_includes_missing_data(pipeline_results):
+    """End-to-end, real pipeline output: every result carries a missing_data key, always with
+    imputed=False (detection/flagging only, this project never fills in a missing EMR value)."""
+    for result in pipeline_results:
+        assert set(result["missing_data"].keys()) == {"missing", "flagged", "imputed"}
+        assert result["missing_data"]["imputed"] is False

@@ -60,8 +60,8 @@ if not patient_ids:
 
 patient_id = st.selectbox("Select a patient", patient_ids)
 
-twin_view, hypotheses_view, audit_view, search_view = st.tabs(
-    ["Digital Twin", "Hypotheses", "Audit Log", "Search"]
+twin_view, hypotheses_view, audit_view, search_view, gap_demo_view = st.tabs(
+    ["Digital Twin", "Hypotheses", "Audit Log", "Search", "Simulated Gaps Demo"]
 )
 
 
@@ -119,6 +119,14 @@ def _render_domain(domain_key: str, label: str, domain: dict) -> None:
     st.markdown(f"**{label}**")
     st.caption(f"pipeline_version: `{domain['pipeline_version']}`")
     _SUMMARY_RENDERERS[domain_key](domain.get("summary") or {})
+
+    missing_data = domain.get("missing_data")
+    if missing_data and missing_data.get("flagged"):
+        with st.container(border=True):
+            st.markdown("⚠️ **Data quality flags**")
+            for item in missing_data["missing"]:
+                st.markdown(f"- {item}")
+            st.caption("Flag only -- nothing here is filled in or estimated.")
 
     with st.expander("Provenance (where this domain's data came from)"):
         source_id = domain.get("source_id")
@@ -313,3 +321,29 @@ with search_view:
                     st.info("No matches.")
                 else:
                     st.dataframe(matches, width="stretch", hide_index=True)
+
+with gap_demo_view:
+    st.markdown("## 🚧 SIMULATED GAPS -- demo only")
+    st.caption(
+        "Not a real patient's missing data. This is the precomputed result of "
+        "scripts/run_simulated_gap_demo.py: each pipeline's missing-data detector run against a "
+        "deliberately corrupted *copy* of one real patient's/subject's/sample's fixture data -- "
+        "never against the real 5-patient database -- just to show each detector actually fires "
+        "on a real gap."
+    )
+    demo = _get("/demo/simulated-gaps")
+    if demo is None:
+        st.info(
+            "Demo hasn't been run yet. From the project root: "
+            "`python scripts/run_simulated_gap_demo.py`."
+        )
+    else:
+        st.error(f"🚧 {demo['label']} 🚧")
+        st.caption(f"Generated {demo['generated_at']}")
+        for domain, result in demo["domains"].items():
+            with st.container(border=True):
+                st.markdown(f"**{domain}** -- injected gap: {result['injected_gap']}")
+                missing_data = result["missing_data"]
+                st.markdown(f"flagged: `{missing_data['flagged']}`, imputed: `{missing_data['imputed']}`")
+                for item in missing_data["missing"]:
+                    st.markdown(f"- {item}")

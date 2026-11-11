@@ -52,3 +52,6 @@ class WearableProfile:
     pipeline_version: str
     windows: list[WearableWindow]
     embedding: np.ndarray
+    # Set by run_wearable_pipeline() after construction (missing_data.py needs this subject's
+    # raw session-discovery result, not just its windows) -- {} until then, never left unset.
+    missing_data: dict = field(default_factory=dict)

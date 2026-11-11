@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 from src.governance.audit import log_audit_event
 from src.wearable_pipeline.embedding import build_wearable_profile
 from src.wearable_pipeline.feature_extraction import extract_window_features
+from src.wearable_pipeline.missing_data import detect_missing_wearable_data
 from src.wearable_pipeline.model import score_window, train_model
 from src.wearable_pipeline.models import WearableProfile, WearableWindow
 from src.wearable_pipeline.preprocessing import preprocess_session
@@ -68,6 +69,9 @@ def run_wearable_pipeline(
         )
         for subject in subjects
     ]
+    for profile, subject in zip(profiles, subjects):
+        sessions_found = discover_sessions(Path(raw_dir) / subject)
+        profile.missing_data = detect_missing_wearable_data(profile, sessions_found)
 
     for subject in subjects:
         log_audit_event(

@@ -30,11 +30,13 @@ def get_twin(db: Session, patient_id: str, version: int | None = None) -> Digita
 
 def get_twin_domain(db: Session, patient_id: str, domain: str, version: int | None = None) -> dict | None:
     """Just one domain's slice of a patient's twin -- its embedding, labeled clinical summary,
-    pipeline_version, and source_id (the raw EMR/genomics/wearable source-dataset ID this
-    domain's data actually came from, if recorded -- see DigitalTwin.{domain}_source_id's own
-    docstring; None for a twin assembled before that column existed, or assembled without one),
-    nothing from the other two domains. `domain` is one of DOMAINS ("emr", "genomic",
-    "wearable"). None if no matching twin exists."""
+    pipeline_version, source_id (the raw EMR/genomics/wearable source-dataset ID this domain's
+    data actually came from, if recorded -- see DigitalTwin.{domain}_source_id's own docstring;
+    None for a twin assembled before that column existed, or assembled without one), and
+    missing_data (that domain's own missing-data detector output, see
+    src/{emr,genomics,wearable}_pipeline/missing_data.py; None under the same conditions as
+    source_id), nothing from the other two domains. `domain` is one of DOMAINS ("emr",
+    "genomic", "wearable"). None if no matching twin exists."""
     if domain not in DOMAINS:
         raise ValueError(f"Unknown domain {domain!r}, expected one of {DOMAINS}")
 
@@ -50,6 +52,7 @@ def get_twin_domain(db: Session, patient_id: str, domain: str, version: int | No
         "embedding": getattr(twin, f"{domain}_embedding"),
         "summary": getattr(twin, f"{domain}_summary") or {},
         "source_id": getattr(twin, f"{domain}_source_id"),
+        "missing_data": getattr(twin, f"{domain}_missing_data"),
     }
 
 

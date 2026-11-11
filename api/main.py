@@ -4,7 +4,9 @@ already-computed, already-stored data; nothing here runs a pipeline, calls the C
 performs any reasoning/prediction on request.
 """
 
+import json
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException
 from sqlalchemy import text
@@ -22,6 +24,7 @@ from api.schemas import (
     HypothesisSourcesResponse,
     PatientsResponse,
     SearchResponse,
+    SimulatedGapDemoResponse,
 )
 from src.db.migrate import run_migrations_to_head
 from src.db.session import engine, get_db
@@ -78,18 +81,21 @@ def get_full_twin(patient_id: str, db: Session = Depends(get_db)):
             embedding=twin.emr_embedding,
             summary=twin.emr_summary or {},
             source_id=twin.emr_source_id,
+            missing_data=twin.emr_missing_data,
         ),
         genomic=DomainEmbedding(
             pipeline_version=twin.genomic_pipeline_version,
             embedding=twin.genomic_embedding,
             summary=twin.genomic_summary or {},
             source_id=twin.genomic_source_id,
+            missing_data=twin.genomic_missing_data,
         ),
         wearable=DomainEmbedding(
             pipeline_version=twin.wearable_pipeline_version,
             embedding=twin.wearable_embedding,
             summary=twin.wearable_summary or {},
             source_id=twin.wearable_source_id,
+            missing_data=twin.wearable_missing_data,
         ),
     )
 
@@ -221,6 +227,7 @@ def trace_patient_domain(patient_id: str, domain: str, db: Session = Depends(get
         embedding_id=embedding_id(result["patient_id"], result["version"], domain),
         summary=result["summary"],
         source_id=source_id,
+        missing_data=result["missing_data"],
         audit_log=_audit_entries(audit_rows),
     )
 
@@ -278,3 +285,24 @@ def search_patients(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return SearchResponse(domain=domain, field=field, matches=matches)
+
+
+SIMULATED_GAP_DEMO_PATH = Path("data/processed/simulated_gap_demo.json")
+
+
+@app.get("/demo/simulated-gaps", response_model=SimulatedGapDemoResponse)
+def get_simulated_gap_demo():
+    """Reads back the precomputed result of scripts/run_simulated_gap_demo.py -- a gap-
+    injection demo that runs each pipeline's missing-data detector against a deliberately
+    corrupted *copy* of fixture data, never the real 5-patient twin.db (see that script's
+    docstring). This endpoint only ever reads the one JSON file that script already wrote; it
+    never runs a pipeline itself, same as every other endpoint here. 404 if the script hasn't
+    been run yet."""
+    if not SIMULATED_GAP_DEMO_PATH.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="Simulated-gap demo hasn't been run yet -- see scripts/run_simulated_gap_demo.py",
+        )
+    with open(SIMULATED_GAP_DEMO_PATH) as f:
+        payload = json.load(f)
+    return SimulatedGapDemoResponse(**payload)

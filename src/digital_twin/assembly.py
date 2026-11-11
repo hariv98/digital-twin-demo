@@ -40,6 +40,9 @@ def assemble_and_store_twin(
     emr_source_id: str | None = None,
     genomic_source_id: str | None = None,
     wearable_source_id: str | None = None,
+    emr_missing_data: dict | None = None,
+    genomic_missing_data: dict | None = None,
+    wearable_missing_data: dict | None = None,
 ) -> DigitalTwin:
     """Writes a new versioned digital twin row for `patient_id`. Never overwrites or deletes
     a previous version for that patient -- `version` is always one more than that patient's
@@ -59,6 +62,11 @@ def assemble_and_store_twin(
     Recording this is what lets a trace query find the actual EMR/genomics/wearable pipeline
     run that produced this domain -- those pipelines log their own audit entries under this raw
     source ID, not under the twin's own patient_id (see src/governance/retrieval.py).
+
+    The `*_missing_data` parameters are each domain's own missing-data detector output (see
+    src/{emr,genomics,wearable}_pipeline/missing_data.py) -- optional, separate columns from
+    `*_summary`, never read by the fusion layer's prompt-building (formatting.py only ever
+    reads `*_summary`): a flag about this twin's own data completeness, not clinical evidence.
     """
     twin = DigitalTwin(
         patient_id=patient_id,
@@ -67,14 +75,17 @@ def assemble_and_store_twin(
         emr_embedding=_as_list(emr_embedding),
         emr_summary=emr_summary,
         emr_source_id=emr_source_id,
+        emr_missing_data=emr_missing_data,
         genomic_pipeline_version=genomic_pipeline_version,
         genomic_embedding=_as_list(genomic_embedding),
         genomic_summary=genomic_summary,
         genomic_source_id=genomic_source_id,
+        genomic_missing_data=genomic_missing_data,
         wearable_pipeline_version=wearable_pipeline_version,
         wearable_embedding=_as_list(wearable_embedding),
         wearable_summary=wearable_summary,
         wearable_source_id=wearable_source_id,
+        wearable_missing_data=wearable_missing_data,
     )
     db.add(twin)
     db.commit()

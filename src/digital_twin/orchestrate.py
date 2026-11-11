@@ -95,14 +95,17 @@ def orchestrate_twin_for_patient(
         emr_pipeline_version=emr_result["pipeline_version"],
         emr_summary=emr_result["clinical_summary"],
         emr_source_id=emr_patient_id,
+        emr_missing_data=emr_result["missing_data"],
         genomic_embedding=genomic_profile.embedding,
         genomic_pipeline_version=genomic_profile.pipeline_version,
         genomic_summary=summarize_pathway_profile(genomic_profile),
         genomic_source_id=genomic_sample_id,
+        genomic_missing_data=genomic_profile.missing_data,
         wearable_embedding=wearable_profile.embedding,
         wearable_pipeline_version=wearable_profile.pipeline_version,
         wearable_summary=summarize_wearable_profile(wearable_profile),
         wearable_source_id=wearable_subject_id,
+        wearable_missing_data=wearable_profile.missing_data,
     )
 
 
