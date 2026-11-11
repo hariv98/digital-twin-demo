@@ -22,6 +22,7 @@ from api.schemas import (
     HypothesesResponse,
     HypothesisResponse,
     HypothesisSourcesResponse,
+    IdentityMappingResponse,
     PatientsResponse,
     SearchResponse,
     SimulatedGapDemoResponse,
@@ -31,6 +32,7 @@ from src.db.session import engine, get_db
 from src.digital_twin.retrieval import DOMAINS, get_twin, get_twin_domain, list_patient_ids, search_twins
 from src.fusion_layer.formatting import embedding_id
 from src.fusion_layer.retrieval import get_hypotheses_for_patient, get_hypothesis_sources
+from src.governance.identity_mapping import DEMO_CONVENTION_DISCLAIMER, get_current_identity_mapping
 from src.governance.redact import redact_source_file
 from src.governance.retrieval import PIPELINE_STAGE_BY_DOMAIN, get_audit_log_entries, get_audit_log_entries_for_stage
 from src.governance.time_display import relative_time
@@ -123,6 +125,31 @@ def get_wearable_domain(patient_id: str, db: Session = Depends(get_db)):
 
 
 assert set(DOMAINS) == {"emr", "genomic", "wearable"}, "a domain route above is missing/stale"
+
+
+@app.get("/patient/{patient_id}/identity-mapping", response_model=IdentityMappingResponse)
+def get_identity_mapping(patient_id: str, db: Session = Depends(get_db)):
+    """The current (latest-asserted) correspondence between this patient_id and the three
+    source datasets' own raw IDs (src/governance/identity_mapping.py), with `disclaimer`
+    carrying the same prominent language shown everywhere else this mapping is surfaced. 404 if
+    no mapping has ever been recorded for this patient_id -- see
+    scripts/seed_identity_mappings.py, which records this project's current demo-convention
+    pairing."""
+    mapping = get_current_identity_mapping(db, patient_id)
+    if mapping is None:
+        raise HTTPException(status_code=404, detail=f"No identity mapping recorded for patient_id={patient_id!r}")
+
+    return IdentityMappingResponse(
+        patient_id=mapping.patient_id,
+        emr_patient_id=mapping.emr_patient_id,
+        wearable_subject_id=mapping.wearable_subject_id,
+        genomic_sample_id=mapping.genomic_sample_id,
+        mapping_method=mapping.mapping_method,
+        mapped_by=mapping.mapped_by,
+        mapped_at=mapping.mapped_at,
+        mapped_at_relative=relative_time(mapping.mapped_at),
+        disclaimer=DEMO_CONVENTION_DISCLAIMER,
+    )
 
 
 @app.get("/patient/{patient_id}/hypotheses", response_model=HypothesesResponse)

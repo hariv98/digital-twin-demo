@@ -16,6 +16,7 @@ from src.emr_pipeline.fhir_loader import discover_patient_bundles, load_patient_
 from src.fusion_layer.formatting import embedding_id
 from src.fusion_layer.reasoning import store_hypothesis
 from src.governance.audit import log_audit_event
+from src.governance.identity_mapping import DEMO_CONVENTION_DISCLAIMER, record_identity_mapping
 
 EMR_EMBEDDING = [1.0, 2.0, 3.0]
 GENOMIC_EMBEDDING = [4.0, 5.0]
@@ -271,6 +272,56 @@ def test_domain_endpoint_never_includes_other_domains(
 
 def test_domain_endpoint_returns_404_for_unknown_patient(client):
     response = client.get("/patient/no-such-patient/genomic")
+    assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# GET /patient/{id}/identity-mapping
+# ---------------------------------------------------------------------------
+
+
+def test_identity_mapping_endpoint_returns_200_with_the_current_mapping(client, db_session):
+    record_identity_mapping(
+        db_session, patient_id="patient-test", emr_patient_id="emr-uuid-123",
+        wearable_subject_id="S1", genomic_sample_id="HG00096",
+        mapping_method="demo-convention", mapped_by="test-suite",
+    )
+
+    response = client.get("/patient/patient-test/identity-mapping")
+    assert response.status_code == 200
+
+    data = response.json()
+    assert set(data.keys()) == {
+        "patient_id", "emr_patient_id", "wearable_subject_id", "genomic_sample_id",
+        "mapping_method", "mapped_by", "mapped_at", "mapped_at_relative", "disclaimer",
+    }
+    assert data["patient_id"] == "patient-test"
+    assert data["emr_patient_id"] == "emr-uuid-123"
+    assert data["wearable_subject_id"] == "S1"
+    assert data["genomic_sample_id"] == "HG00096"
+    assert data["mapping_method"] == "demo-convention"
+    assert data["mapped_by"] == "test-suite"
+    assert data["mapped_at_relative"]
+    assert data["disclaimer"] == DEMO_CONVENTION_DISCLAIMER
+
+
+def test_identity_mapping_endpoint_returns_the_latest_mapping_when_more_than_one_recorded(client, db_session):
+    record_identity_mapping(
+        db_session, patient_id="patient-test", emr_patient_id="emr-old",
+        wearable_subject_id="S1", genomic_sample_id="HG00096", mapping_method="demo-convention",
+    )
+    record_identity_mapping(
+        db_session, patient_id="patient-test", emr_patient_id="emr-new",
+        wearable_subject_id="S1", genomic_sample_id="HG00096", mapping_method="demo-convention",
+    )
+
+    response = client.get("/patient/patient-test/identity-mapping")
+    assert response.status_code == 200
+    assert response.json()["emr_patient_id"] == "emr-new"
+
+
+def test_identity_mapping_endpoint_returns_404_when_none_recorded(client):
+    response = client.get("/patient/no-such-patient/identity-mapping")
     assert response.status_code == 404
 
 
@@ -554,6 +605,7 @@ def test_api_responses_never_leak_a_raw_patient_identifier_end_to_end():
             f"/patient/{patient_id}/trace/emr",
             f"/patient/{patient_id}/trace/genomic",
             f"/patient/{patient_id}/trace/wearable",
+            f"/patient/{patient_id}/identity-mapping",
         ):
             response = real_client.get(path)
             assert response.status_code == 200

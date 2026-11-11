@@ -2,15 +2,14 @@
 
 ## Current Phase
 
-Phase 14 -- Missing-data detection
+Phase 15 -- Identity-mapping table
 
 ## Status
 
-Complete -- all 8 original phases, all four post-review refinements, and Phases 13-14 (query/
-trace layer, missing-data detection -- the first two of the five agreed fixes after Alembic)
-complete. Next up (per the agreed phase order): a persisted cross-source identity-mapping table,
-a real-1000-Genomes-data attempt, and run-from-the-app actions behind an opt-in flag. See Next
-Steps.
+Complete -- all 8 original phases, all four post-review refinements, and Phases 13-15 (query/
+trace layer, missing-data detection, identity-mapping table -- the first three of the five agreed
+fixes after Alembic) complete. Next up (per the agreed phase order): a real-1000-Genomes-data
+attempt and run-from-the-app actions behind an opt-in flag. See Next Steps.
 
 | Phase | Name | Status |
 |---|---|---|
@@ -29,6 +28,7 @@ Steps.
 | 12 | Adopt Alembic for schema migrations (refinement) | Complete |
 | 13 | Query/trace layer (refinement) | Complete |
 | 14 | Missing-data detection (refinement) | Complete |
+| 15 | Identity-mapping table (refinement) | Complete |
 
 ## Completed
 
@@ -986,6 +986,76 @@ clearly-labeled "SIMULATED GAPS - demo only" marker
       order from the log output -- baseline, then `source_id` columns, then `missing_data`
       columns).
 
+**Phase 15 -- Identity-mapping table**: third of the user's five requested fixes (phase order:
+Alembic, query/trace layer, missing-data -- done -- then identity mapping, then real genomics,
+then run-from-the-app). The user chose option A explicitly: persist the current positional
+pairing in a persisted, append-only, audit-logged table with `mapping_method="demo-convention"`
+and prominent disclaimer language; do **not** generate any linked synthetic data (the second
+option from Phase 13's own framing -- generating wearable/genomic data for the same Synthea
+patients -- was declined, not deferred; nothing in this phase touches `data/raw/` or creates any
+new synthetic records)
+- [x] `src/governance/models.py` -- new `IdentityMapping` model: `patient_id`,
+      `emr_patient_id`, `wearable_subject_id`, `genomic_sample_id`, `mapping_method`,
+      `mapped_by`, `mapped_at` -- exactly the schema the five-fixes message specified. Append-
+      only, same convention as `AuditLogEntry`/`DigitalTwin`: never updated or deleted in place,
+      a changed mapping is always a new row, so the full history of how a correspondence was
+      ever asserted stays reviewable. The model's own docstring carries the full, unabbreviated
+      "these are three independent public datasets, not the same real person" disclaimer.
+- [x] `src/governance/identity_mapping.py` (new) -- `record_identity_mapping()` (writes one row,
+      also logs an `audit_log` row with `pipeline_stage="identity_mapping"`, same convention as
+      every other write path in this project); `get_current_identity_mapping()` (append-only
+      read convention: "current" means the latest row by `mapped_at` for that `patient_id`, not
+      the only row); `get_all_current_identity_mappings()`; `build_id_mappings_for_orchestration()`
+      (reshapes the current mappings into the exact `id_mappings` list-of-dicts shape
+      `src.digital_twin.orchestrate.orchestrate_twins_for_cohort()` already expects, so a future
+      cohort re-assembly can read this persisted table instead of a freshly hand-written ID
+      list). `DEMO_CONVENTION_DISCLAIMER` is the one literal disclaimer string, defined once and
+      reused everywhere this mapping is shown (the model docstring, the API response, the UI) so
+      the wording can never quietly drift between those surfaces.
+- [x] `migrations/versions/309fe70242fa_add_identity_mappings_table.py` (generated via
+      autogenerate against a copy of the real DB, verified lossless on the copy first -- same
+      "test on a copy first" discipline as every prior migration -- then applied to the real
+      `data/processed/twin.db` for real).
+- [x] `scripts/seed_identity_mappings.py` (new, committed -- not a scratch one-off, since this
+      mapping is now part of the project's permanent mechanism) -- replaces the ad hoc
+      positional list that used to live only as copy-pasted ID arrays scattered across one-off
+      backfill scripts and `tests/test_digital_twin_orchestrate.py`'s module constants with one
+      script that writes the *same* pairing down into the persisted table, with
+      `mapping_method="demo-convention"` and `mapped_by="scripts/seed_identity_mappings.py"`.
+      Run against the real database for real: all 5 rows recorded, matching the exact pairing
+      used since Phase 4 (patient-1..5 <-> the 5 EMR bundles in discovery order <-> S1..S5 <->
+      HG00096/97/99/100/101), each with a corresponding `identity_mapping` audit_log row.
+- [x] `GET /patient/{id}/identity-mapping` (new, read-only) -- the current mapping plus
+      `disclaimer` (the exact `DEMO_CONVENTION_DISCLAIMER` text, so a caller never has to look
+      elsewhere for the caveat); 404 if no mapping has ever been recorded for that patient_id.
+- [x] `app/main.py` -- the Digital Twin tab now shows a prominent `st.warning(...)` banner
+      (mapping_method + when it was recorded + the full disclaimer text) right under the twin's
+      own header, before any domain content -- every viewer sees the caveat first, not buried in
+      an expander.
+- [x] Tests: `tests/test_governance.py` -- `record_identity_mapping()` persists correctly and
+      logs its audit row; `get_current_identity_mapping()`'s append-only "latest wins" semantics
+      (recording a second mapping never touches the first row, both coexist); 404-equivalent
+      None case for an unmapped patient; `get_all_current_identity_mappings()`'s per-patient
+      latest-only, sorted result; `build_id_mappings_for_orchestration()`'s exact shape match
+      against what `orchestrate_twins_for_cohort()` expects; a direct assertion that the
+      disclaimer text actually says the thing it's supposed to say ("independent public
+      datasets", "not the same real person", "not real linked patient data"), not a vague,
+      hedged sentence. `tests/test_api.py` -- the endpoint's 200 shape, latest-mapping-wins
+      behavior, and 404 for an unmapped patient; added the new endpoint to the existing
+      real-database identifier-leak test's path list (the UUID carve-out already covers
+      `emr_patient_id`, so no new exception needed). `tests/test_app_ui.py` -- the disclaimer
+      banner actually renders on the Digital Twin tab.
+- [x] Verified end-to-end in Docker across the established 3-scenario convention (schema-
+      affecting change): baked-in DB with no volume mount, `docker compose up`'s volume-mounted
+      DB, and a genuinely fresh `DATABASE_URL` with no existing file (confirmed all four
+      migrations now run in order: baseline, `source_id` columns, `missing_data` columns,
+      `identity_mappings` table).
+- [x] Added a note to this file's Known Issues (see below) that `audit_log.source_file` still
+      stores the raw, name-bearing Synthea filename -- Phase 13's `redact_source_file()` only
+      redacts it at the API response boundary (read time), not in the column itself (write
+      time) -- per the user's explicit instruction to document this honestly rather than let the
+      Phase 13 fix read as a complete resolution.
+
 ## Test Status
 
 Verified in both environments:
@@ -1305,6 +1375,30 @@ patients to a new version=3 twin so `data/processed/twin.db` reflects the new de
 counts confirmed (15 `digital_twins` rows now: 5 patients x 3 versions; still 2 `hypotheses`,
 untouched, still citing version=1 embeddings).
 
+**Phase 15 -- Identity-mapping table (2026-11-11)**, 10 new tests (6 in `test_governance.py`,
+3 in `test_api.py`, 1 in `test_app_ui.py`):
+
+Local venv (after confirming all 199 pre-existing tests still passed before adding anything new,
+per the user's explicit instruction this phase):
+```
+208 passed, 1 warning in 236.44s (0:03:56)
+```
+
+Docker (`docker compose build` then `docker compose run --rm app pytest -q`):
+```
+208 passed in 416.58s (0:06:56)
+```
+
+All 208 tests, across all thirteen test files, pass in both environments. Verified end-to-end in
+Docker across the established 3-scenario convention (schema-affecting change) -- see Phase 15
+completed notes above.
+
+Also verified end-to-end outside pytest: ran `scripts/seed_identity_mappings.py` against the
+real `data/processed/twin.db` -- all 5 rows recorded with `mapping_method="demo-convention"`,
+matching the pairing used since Phase 4 exactly; confirmed the corresponding `identity_mapping`
+audit_log rows exist; confirmed `GET /patient/patient-1/identity-mapping` returns the real
+mapping plus the full disclaimer text over HTTP, and a 404 for an unknown patient.
+
 ## Known Issues / Blockers
 
 - The EMR, wearable, and genomics source datasets have **disjoint patient ID spaces** (Synthea
@@ -1313,7 +1407,12 @@ untouched, still citing version=1 embeddings).
   so far (in tests and in the real `data/processed/twin.db`) uses an arbitrary positional pairing
   chosen at the call site (see Phase 4 completed notes above), not a genuine identity link. Treat
   `data/processed/twin.db`'s current 5 rows as a mechanics demonstration, not 5 real patients'
-  actual combined state.
+  actual combined state. **Now persisted explicitly (Phase 15):** this exact pairing is recorded
+  in the `identity_mappings` table with `mapping_method="demo-convention"` and a prominent
+  disclaimer (`src/governance/identity_mapping.py`'s `DEMO_CONVENTION_DISCLAIMER`), queryable via
+  `GET /patient/{id}/identity-mapping` and shown in the UI -- the limitation itself is unchanged,
+  it's just no longer only documented in this file's prose. Per the user's explicit choice, no
+  genuinely linked data (synthetic or otherwise) was generated to replace it.
 - `orchestrate_twin_for_patient()` re-runs the *entire* wearable and genomics cohort pipelines
   (LSTM training across all subjects; PLINK/SnpEff/gseapy across the whole VCF) on every call
   unless `wearable_profiles`/`genomic_profiles` are passed in from a previous run -- calling it in
@@ -1351,18 +1450,30 @@ untouched, still citing version=1 embeddings).
   patient's actual known identifiers (`known_identifier_strings()`) before treating a `passed:
   False` result as a genuine leak, exactly as `tests/test_governance.py`'s third PHI check test
   does.
-- **Resolved (Phase 13 follow-up).** `audit_log.source_file` embedded a real given+family name
-  for every EMR-pipeline row, because Synthea names its FHIR bundle files
-  `"{given}_{family}_{patientId}.json"` -- invisible as long as nothing read that column back out
-  through the running application, until Phase 13's `/audit-log`/`/trace/{domain}` endpoints did.
-  Caught by a new end-to-end test checking real API responses against each real patient's actual
-  identifiers (not just governance's own internal PHI-check module, which only ever checked note
-  text, never this column). Fixed via `src/governance/redact.py`'s `redact_source_file()`,
-  applied at the one place both endpoints build their response rows from
-  (`api/main.py::_audit_entries()`) -- see Phase 13 completed notes above for the full writeup.
-  If a future pipeline/data source ever logs a `source_file` whose filename embeds a real
-  identifier in some *other* shape (not a name before a UUID), this redaction won't catch it --
-  it's a targeted fix for the one concrete pattern found, not a general filename-PHI scrubber.
+- **Partially resolved (Phase 13 follow-up) -- read-time only, not write-time.**
+  `audit_log.source_file` embedded a real given+family name for every EMR-pipeline row, because
+  Synthea names its FHIR bundle files `"{given}_{family}_{patientId}.json"` -- invisible as long
+  as nothing read that column back out through the running application, until Phase 13's
+  `/audit-log`/`/trace/{domain}` endpoints did. Caught by a new end-to-end test checking real API
+  responses against each real patient's actual identifiers (not just governance's own internal
+  PHI-check module, which only ever checked note text, never this column). Fixed via
+  `src/governance/redact.py`'s `redact_source_file()`, applied at the one place both endpoints
+  build their response rows from (`api/main.py::_audit_entries()`) -- see Phase 13 completed
+  notes above for the full writeup.
+  **Important caveat (added Phase 15, per explicit user instruction):** this redaction happens
+  only at the API response boundary (read time) -- the `audit_log.source_file` column in
+  `data/processed/twin.db` itself still contains the raw, name-bearing path, exactly as every
+  EMR-pipeline run has always logged it (Phase 6's `log_audit_event()` call was never changed;
+  see Phase 13's own writeup for why -- rewriting already-logged audit history, or Phase 1-3's
+  pipeline logging calls, was deliberately out of scope). Any consumer that reads `audit_log`
+  directly rather than through this API -- a database export, a backup, a report generated by
+  direct SQL, a future admin tool -- would see the unredacted name. A real (non-demo) system
+  handling this data should redact at write time (e.g. in `log_audit_event()` itself, or in each
+  pipeline's call site, before the row is ever persisted), not rely on a read-time filter at one
+  API boundary as the only safeguard. If a future pipeline/data source ever logs a `source_file`
+  whose filename embeds a real identifier in some *other* shape (not a name before a UUID), this
+  redaction won't catch it either -- it's a targeted fix for the one concrete pattern found, not
+  a general filename-PHI scrubber.
 - No cross-cutting audit-logging/institutional-boundary enforcement beyond what Phase 6 built
   (audit logging + PHI/fairness check stubs) -- "institutional boundaries" (doc: "local data
   stays within institutional boundaries; only embeddings/model updates move", e.g. federated
@@ -1459,20 +1570,27 @@ untouched, still citing version=1 embeddings).
   UI, plus a gap-injection demo on copied fixtures (`scripts/run_simulated_gap_demo.py`, never
   the real 5-patient data) displayed behind a clearly-labeled "SIMULATED GAPS - demo only" banner
   via `GET /demo/simulated-gaps` and the UI's "Simulated Gaps Demo" tab.
+- **Done (Phase 15).** The persisted, append-only, audit-logged identity-mapping table
+  (`IdentityMapping`: `patient_id`/`emr_patient_id`/`wearable_subject_id`/`genomic_sample_id`/
+  `mapping_method`/`mapped_by`/`mapped_at`) is live, seeded with the current pairing under
+  `mapping_method="demo-convention"`, surfaced via `GET /patient/{id}/identity-mapping` and a
+  prominent UI disclaimer banner. Per the user's explicit choice: no linked synthetic data was
+  generated -- that option (from Phase 13's original framing) was declined outright, not
+  deferred. If the user ever wants genuinely linked data later, that's a fresh decision to make
+  then, not something implied by this phase.
 - Next up, per the plan agreed with the user (phase order: Alembic, query/trace layer,
-  missing-data -- all three done -- then the identity-mapping table, then a
-  real-1000-Genomes-data attempt, then run-from-the-app actions): a persisted, append-only,
-  audit-logged `patient_id`/`emr_patient_id`/`wearable_subject_id`/`genomic_sample_id`/
-  `mapping_method`/`mapped_by`/`mapped_at` table replacing the current ad hoc positional pairing
-  (`mapping_method="demo-convention"` for the existing pairing, with prominent language that the
-  three public datasets are not the same people) -- then present the user two options for
-  producing genuinely linked data and wait for their choice before building either; an attempt at
-  real 1000 Genomes data for 5 samples via EBI/NCBI/AWS mirrors and `bcftools` region queries,
-  strictly validating file type before ever treating a download as a VCF, with the current
-  hand-crafted VCF kept as a clearly labeled fallback if every real source fails; and
-  run-from-the-app POST endpoints (pipeline run / twin assembly / hypothesis generation as
-  background jobs with a status endpoint) gated behind an `ENABLE_RUN_ACTIONS` env flag, off by
-  default, bound to localhost only, with every run audit-logged.
+  missing-data, identity-mapping table -- all four done -- then a real-1000-Genomes-data
+  attempt, then run-from-the-app actions): an attempt at real 1000 Genomes data for 5 samples
+  via EBI/NCBI/AWS mirrors and `bcftools` region queries, strictly validating file type before
+  ever treating a download as a VCF, with the current hand-crafted VCF kept as a clearly labeled
+  fallback if every real source fails; and run-from-the-app POST endpoints (pipeline run / twin
+  assembly / hypothesis generation as background jobs with a status endpoint) gated behind an
+  `ENABLE_RUN_ACTIONS` env flag, off by default, bound to localhost only, with every run
+  audit-logged.
+- A real system handling this data should redact PHI-adjacent content (e.g. `audit_log.
+  source_file`'s raw filename) at write time, not only at the API response boundary the way
+  Phase 13's `redact_source_file()` currently does -- see the strengthened Known Issues entry
+  above (added Phase 15, per explicit user instruction) for the full caveat.
 - Consider adding retry-on-schema-violation to `generate_hypothesis()` (distinct from
   `_call_claude()`'s existing transient-network retry) -- Phase 9 hit two one-off Claude tool-call
   formatting misses that both succeeded on a plain retry (see Known Issues); an automatic bounded

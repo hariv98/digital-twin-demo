@@ -19,6 +19,13 @@ from src.fusion_layer.reasoning import generate_and_store_hypothesis
 from src.genomics_pipeline.pipeline import run_genomics_pipeline
 from src.governance.audit import log_audit_event
 from src.governance.fairness_check import check_subgroup_fairness
+from src.governance.identity_mapping import (
+    DEMO_CONVENTION_DISCLAIMER,
+    build_id_mappings_for_orchestration,
+    get_all_current_identity_mappings,
+    get_current_identity_mapping,
+    record_identity_mapping,
+)
 from src.governance.models import AuditLogEntry
 from src.governance.phi_check import check_demographics_for_phi, check_notes_for_phi, check_patient_record_for_phi
 from src.governance.redact import redact_source_file
@@ -367,3 +374,115 @@ def test_redact_source_file_handles_a_bare_filename_with_no_directory():
     assert redact_source_file("Del587_Abernathy524_d98c0bff-46fc-7b08-a6a6-2fca67f0ab0b.json") == (
         "d98c0bff-46fc-7b08-a6a6-2fca67f0ab0b.json"
     )
+
+
+# ---------------------------------------------------------------------------
+# identity_mapping.py -- the persisted, append-only record of how digital twins correspond to
+# the three source datasets' own raw IDs (replaces the ad hoc positional list).
+# ---------------------------------------------------------------------------
+
+
+def test_record_identity_mapping_persists_the_mapping_and_logs_an_audit_row(db):
+    mapping = record_identity_mapping(
+        db,
+        patient_id="patient-1",
+        emr_patient_id="emr-uuid-1",
+        wearable_subject_id="S1",
+        genomic_sample_id="HG00096",
+        mapping_method="demo-convention",
+        mapped_by="test-suite",
+    )
+
+    assert mapping.id is not None
+    assert mapping.patient_id == "patient-1"
+    assert mapping.emr_patient_id == "emr-uuid-1"
+    assert mapping.wearable_subject_id == "S1"
+    assert mapping.genomic_sample_id == "HG00096"
+    assert mapping.mapping_method == "demo-convention"
+    assert mapping.mapped_by == "test-suite"
+    assert mapping.mapped_at is not None
+
+    rows = _audit_rows(db, "identity_mapping", "patient-1")
+    assert len(rows) == 1
+    assert rows[0].action == "record_identity_mapping"
+    assert rows[0].pipeline_version == "demo-convention"
+
+
+def test_get_current_identity_mapping_returns_none_when_never_recorded(db):
+    assert get_current_identity_mapping(db, "no-such-patient") is None
+
+
+def test_get_current_identity_mapping_returns_the_latest_row_append_only(db):
+    """Append-only: recording a second mapping for the same patient_id never updates or deletes
+    the first -- both rows coexist, and "current" means the most recent by mapped_at."""
+    first = record_identity_mapping(
+        db, patient_id="patient-1", emr_patient_id="emr-old", wearable_subject_id="S1",
+        genomic_sample_id="HG00096", mapping_method="demo-convention",
+    )
+    second = record_identity_mapping(
+        db, patient_id="patient-1", emr_patient_id="emr-new", wearable_subject_id="S1",
+        genomic_sample_id="HG00096", mapping_method="demo-convention-corrected",
+    )
+
+    current = get_current_identity_mapping(db, "patient-1")
+    assert current.id == second.id
+    assert current.emr_patient_id == "emr-new"
+
+    # The first row still exists, untouched -- this is append-only, not an update in place.
+    all_rows = db.query(type(first)).filter_by(patient_id="patient-1").all()
+    assert len(all_rows) == 2
+    assert {row.id for row in all_rows} == {first.id, second.id}
+    assert any(row.emr_patient_id == "emr-old" for row in all_rows)
+
+
+def test_get_all_current_identity_mappings_returns_latest_per_patient_sorted(db):
+    record_identity_mapping(
+        db, patient_id="patient-2", emr_patient_id="emr-2", wearable_subject_id="S2",
+        genomic_sample_id="HG00097", mapping_method="demo-convention",
+    )
+    record_identity_mapping(
+        db, patient_id="patient-1", emr_patient_id="emr-1-old", wearable_subject_id="S1",
+        genomic_sample_id="HG00096", mapping_method="demo-convention",
+    )
+    record_identity_mapping(
+        db, patient_id="patient-1", emr_patient_id="emr-1-new", wearable_subject_id="S1",
+        genomic_sample_id="HG00096", mapping_method="demo-convention",
+    )
+
+    mappings = get_all_current_identity_mappings(db)
+
+    assert [m.patient_id for m in mappings] == ["patient-1", "patient-2"]  # sorted
+    assert mappings[0].emr_patient_id == "emr-1-new"  # the latest for patient-1, not the first
+
+
+def test_build_id_mappings_for_orchestration_matches_orchestrate_twins_for_cohort_shape(db):
+    record_identity_mapping(
+        db, patient_id="patient-1", emr_patient_id="emr-1", wearable_subject_id="S1",
+        genomic_sample_id="HG00096", mapping_method="demo-convention",
+    )
+    record_identity_mapping(
+        db, patient_id="patient-2", emr_patient_id="emr-2", wearable_subject_id="S2",
+        genomic_sample_id="HG00097", mapping_method="demo-convention",
+    )
+
+    id_mappings = build_id_mappings_for_orchestration(db)
+
+    assert id_mappings == [
+        {
+            "patient_id": "patient-1", "emr_patient_id": "emr-1",
+            "wearable_subject_id": "S1", "genomic_sample_id": "HG00096",
+        },
+        {
+            "patient_id": "patient-2", "emr_patient_id": "emr-2",
+            "wearable_subject_id": "S2", "genomic_sample_id": "HG00097",
+        },
+    ]
+
+
+def test_demo_convention_disclaimer_is_prominent_and_explicit():
+    """Not a precise wording test -- just confirms the disclaimer actually says the thing it's
+    supposed to say, so this doesn't quietly become a vague, hedged sentence over time."""
+    disclaimer = DEMO_CONVENTION_DISCLAIMER.lower()
+    assert "independent public datasets" in disclaimer
+    assert "not" in disclaimer and "same real person" in disclaimer
+    assert "not real linked patient data" in disclaimer

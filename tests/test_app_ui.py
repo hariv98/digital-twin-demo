@@ -67,6 +67,23 @@ def _full_twin_response(patient_id: str, diagnosis_marker: str) -> dict:
     }
 
 
+IDENTITY_MAPPING_DISCLAIMER_MARKER = "DISCLAIMER-MARKER-not-the-same-real-person"
+
+
+def _identity_mapping_response(patient_id: str) -> dict:
+    return {
+        "patient_id": patient_id,
+        "emr_patient_id": f"{patient_id}-emr-source",
+        "wearable_subject_id": f"{patient_id}-wearable-source",
+        "genomic_sample_id": f"{patient_id}-genomic-source",
+        "mapping_method": "demo-convention",
+        "mapped_by": "test-fixture",
+        "mapped_at": "2026-01-01T00:00:00+00:00",
+        "mapped_at_relative": "10 months ago",
+        "disclaimer": IDENTITY_MAPPING_DISCLAIMER_MARKER,
+    }
+
+
 def _trace_response(patient_id: str, domain: str) -> dict:
     return {
         "patient_id": patient_id,
@@ -148,6 +165,8 @@ def _route(path: str, selected_patient_id: str) -> MagicMock:
             return _fake_response(200, {"patient_id": patient_id, "hypotheses": [HYPOTHESIS_SUMMARY]})
         if path == f"/patient/{patient_id}/audit-log":
             return _fake_response(200, {"patient_id": patient_id, "audit_log": []})
+        if path == f"/patient/{patient_id}/identity-mapping":
+            return _fake_response(200, _identity_mapping_response(patient_id))
         for domain in ("emr", "genomic", "wearable"):
             if path == f"/patient/{patient_id}/trace/{domain}":
                 return _fake_response(200, _trace_response(patient_id, domain))
@@ -222,6 +241,14 @@ def test_selecting_the_other_patient_shows_their_data_not_the_firsts(run_app_as)
     assert B_DIAGNOSIS_MARKER in text
     assert A_DIAGNOSIS_MARKER not in text
     assert PATIENT_A in text  # still cited, still not shown in clinical detail
+
+
+def test_digital_twin_tab_shows_the_identity_mapping_disclaimer_prominently(run_app_as):
+    at = run_app_as(PATIENT_A)
+    text = _all_rendered_text(at)
+
+    assert "demo-convention" in text
+    assert IDENTITY_MAPPING_DISCLAIMER_MARKER in text
 
 
 # ---------------------------------------------------------------------------

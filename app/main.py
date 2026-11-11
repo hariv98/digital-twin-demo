@@ -154,6 +154,14 @@ with twin_view:
         st.subheader(f"{patient_id} -- twin version {twin['version']}")
         st.caption(f"Assembled {twin['created_at_relative']}")
 
+        identity_mapping = _get(f"/patient/{patient_id}/identity-mapping")
+        if identity_mapping is not None:
+            st.warning(
+                f"⚠️ **Identity mapping: `{identity_mapping['mapping_method']}`** "
+                f"(recorded {identity_mapping['mapped_at_relative']})\n\n"
+                f"{identity_mapping['disclaimer']}"
+            )
+
         all_tab, emr_tab, genomic_tab, wearable_tab = st.tabs(
             ["All domains", "EMR only", "Genomic only", "Wearable only"]
         )

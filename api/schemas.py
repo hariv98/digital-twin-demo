@@ -166,6 +166,24 @@ class SearchResponse(BaseModel):
     matches: list[SearchMatch]
 
 
+class IdentityMappingResponse(BaseModel):
+    """GET /patient/{id}/identity-mapping -- the current (latest-asserted) correspondence
+    between this patient_id and the three source datasets' own raw IDs, plus `disclaimer`: the
+    exact same prominent, unabbreviated language shown everywhere else this mapping is surfaced
+    (src.governance.identity_mapping.DEMO_CONVENTION_DISCLAIMER) -- a reader of this response
+    never has to go looking for the caveat separately."""
+
+    patient_id: str
+    emr_patient_id: str
+    wearable_subject_id: str
+    genomic_sample_id: str
+    mapping_method: str
+    mapped_by: str | None
+    mapped_at: datetime
+    mapped_at_relative: str
+    disclaimer: str
+
+
 class SimulatedGapDemoResponse(BaseModel):
     """GET /demo/simulated-gaps -- reads back the precomputed result of
     scripts/run_simulated_gap_demo.py (a gap-injection demo run offline, against throwaway

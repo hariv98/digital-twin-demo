@@ -181,6 +181,10 @@ already-computed, already-stored data.
   `scripts/run_simulated_gap_demo.py` (see "Missing-data detection" below); `404` if that script
   hasn't been run yet. Like every other endpoint here, this only ever reads already-written data
   -- it never runs anything on request.
+- `GET /patient/{id}/identity-mapping` -- the current patient_id<->EMR/wearable/genomic
+  source-ID correspondence (see "Identity mapping" below), plus `disclaimer`: the full caveat
+  text explaining what that correspondence actually is (and isn't); `404` if none has ever been
+  recorded for that patient_id.
 
 Every full-twin/per-domain/trace response also carries `missing_data` (that domain's own
 missing-data detector output, `{"missing": [...], "flagged": bool, "imputed": false}` -- see
@@ -217,6 +221,23 @@ Its result is written to `data/processed/simulated_gap_demo.json` (gitignored), 
 via `GET /demo/simulated-gaps`, and rendered in the Streamlit UI's "Simulated Gaps Demo" tab
 behind an unmistakable "SIMULATED GAPS - demo only" banner -- never to be confused with a real
 patient's missing-data finding.
+
+### Identity mapping
+
+The EMR (Synthea), wearable (Exam Stress Dataset), and genomics (this demo's VCF) source
+datasets are three **independent public datasets** with disjoint, unrelated real patient
+identities -- see "Known Issues" in PROGRESS.md. This project pairs them by an arbitrary,
+explicit, project-internal convention (patient-1 with one specific Synthea UUID, one wearable
+subject folder, one VCF sample column, and so on) purely so a three-domain digital twin has
+something to assemble from. **This is never a claim that these are the same real person.**
+
+That pairing is persisted in the `identity_mappings` table (`src/governance/models.py`'s
+`IdentityMapping`) -- append-only, audit-logged (`src/governance/identity_mapping.py`'s
+`record_identity_mapping()`), with `mapping_method="demo-convention"` for the current pairing.
+`scripts/seed_identity_mappings.py` writes this project's current pairing down (it does **not**
+generate any new or linked data); `GET /patient/{id}/identity-mapping` and the Streamlit UI's
+Digital Twin tab both surface the current mapping alongside the full disclaimer text, so the
+caveat is never buried in a database table only an operator would think to query.
 
 ## Database
 
