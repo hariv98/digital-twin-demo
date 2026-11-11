@@ -65,6 +65,7 @@ def _mock_client_returning(hypothesis: dict) -> MagicMock:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_emr_pipeline_run_produces_audit_log_entry(db):
     bundle_path = discover_patient_bundles("data/raw/emr")[0]
     result = run_emr_pipeline_for_patient(bundle_path, notes_dir="data/raw/emr_notes", db=db)
@@ -78,6 +79,7 @@ def test_emr_pipeline_run_produces_audit_log_entry(db):
     assert entry.timestamp is not None
 
 
+@pytest.mark.slow
 def test_wearable_pipeline_run_produces_audit_log_entry_per_subject(db):
     # epochs=5, not the pipeline's default 150 -- audit logging doesn't depend on how well the
     # model trained, only that the pipeline ran, so a fast run is enough to test it.
@@ -91,6 +93,7 @@ def test_wearable_pipeline_run_produces_audit_log_entry_per_subject(db):
         assert rows[0].pipeline_version == profile.pipeline_version
 
 
+@pytest.mark.slow
 def test_genomics_pipeline_run_produces_audit_log_entry_per_sample(db):
     profiles = run_genomics_pipeline(db=db)
     assert profiles
@@ -192,6 +195,7 @@ def test_phi_check_passes_on_clean_data():
     assert combined.findings == []
 
 
+@pytest.mark.slow
 def test_phi_check_on_real_deidentified_emr_output_finds_no_actual_patient_identifiers(db):
     """End-to-end: run the real EMR pipeline for one patient and confirm none of governance's
     PHI check findings correspond to this patient's *actual* known identifiers (name, phone,

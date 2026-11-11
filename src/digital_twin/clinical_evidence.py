@@ -11,6 +11,18 @@ from sqlalchemy.orm import Session
 from src.digital_twin.models import ClinicalEventRecord, ClinicalNoteRecord, DigitalTwin
 from src.emr_pipeline.models import ClinicalEvent, ClinicalNote
 
+# Mirrors src/emr_pipeline/summary.py's identical rule: note-derived diagnosis/medication
+# matches use nlp_extraction.py's "first significant word" heuristic, which occasionally
+# produces a generic non-clinical word ("history", "social") instead of an actual diagnosis or
+# medication. Harmless diluted into an embedding mean-pool; actively misleading as citable
+# evidence or clinician-facing display -- this is the real bug src/patient_qa/tools.py's
+# get_conditions()/get_medications() hit first (see PROGRESS.md's Phase 16B notes), now fixed
+# once, here, for every reader of persisted clinical events (Q&A, Summary, Timeline) rather
+# than re-implemented per caller. Symptoms are exempt (always note-derived, always from the
+# clean, curated SYMPTOM_LEXICON); labs are exempt (always structured, from Observation
+# resources).
+_STRUCTURED_ONLY_EVENT_TYPES = {"diagnosis", "medication"}
+
 
 def persist_clinical_events(
     db: Session,
@@ -93,6 +105,15 @@ def get_clinical_notes(db: Session, patient_id: str, version: int | None = None)
         .all()
     )
     return sorted(rows, key=lambda r: (r.note_date is None, r.note_date or ""))
+
+
+def get_clean_clinical_events(db: Session, patient_id: str, version: int | None = None) -> list[ClinicalEventRecord]:
+    """Same as get_clinical_events(), minus note-derived diagnosis/medication noise (see
+    _STRUCTURED_ONLY_EVENT_TYPES above) -- the one filtered view every clinician/Q&A-facing
+    reader of this patient's EMR evidence should use; get_clinical_events() itself stays
+    unfiltered for callers that genuinely want the raw, complete persisted record."""
+    events = get_clinical_events(db, patient_id, version)
+    return [e for e in events if not (e.event_type in _STRUCTURED_ONLY_EVENT_TYPES and e.source != "structured")]
 
 
 def get_clinical_event_by_id(db: Session, event_id: int) -> ClinicalEventRecord | None:

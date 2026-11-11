@@ -2,18 +2,24 @@
 
 ## Current Phase
 
-Phase 16B -- Clinician-facing redesign: patient Q&A backend (src/patient_qa/, POST
-/patient/{id}/ask)
+Phase 16C -- Clinician-facing redesign: new read endpoints (GET /patient/{id}/summary,
+GET /patient/{id}/timeline)
 
 ## Status
 
 Phase 16 is a new, separately-scoped initiative (clinician-facing UI redesign + per-patient
 "Ask" question answering) building on top of Phases 13-15, broken into five sub-phases (A-E)
-per an explicit plan the user approved before any code was written. Phases 16A and 16B are
-complete; 16C-16E (new read endpoints, UI redesign, final verification) are not yet started.
-See this phase's own completed notes below for the full writeup -- including two real bugs
-found and fixed by actually running this against real data and a real container, not just the
-mocked automated test suite -- and Next Steps for what 16C-16E will build.
+per an explicit plan the user approved before any code was written. Phases 16A-16C are
+complete; 16D-16E (UI redesign, final verification) are not yet started. See this phase's own
+completed notes below for the full writeup, and Next Steps for what 16D-16E will build.
+
+Starting this phase, the testing workflow also changed per explicit user instruction: slow
+tests (ones that run a real ML pipeline) are now marked `@pytest.mark.slow` and skippable with
+`-m "not slow"` during development; `pytest-xdist` is installed for parallel runs; Docker
+verification is deferred to the final sub-phase (16E) rather than repeated every sub-phase; and
+the full suite (including slow tests) still runs once before every commit, with the privacy/
+no-names/citation-whitelist tests always run regardless. See the Phase 16C completed section
+below for the full detail on what got marked and why.
 
 | Phase | Name | Status |
 |---|---|---|
@@ -35,7 +41,7 @@ mocked automated test suite -- and Next Steps for what 16C-16E will build.
 | 15 | Identity-mapping table (refinement) | Complete |
 | 16A | Clinician redesign -- data foundation (refinement) | Complete |
 | 16B | Clinician redesign -- patient Q&A backend (refinement) | Complete |
-| 16C | Clinician redesign -- new read endpoints (refinement) | Not started |
+| 16C | Clinician redesign -- new read endpoints (refinement) | Complete |
 | 16D | Clinician redesign -- UI redesign (refinement) | Not started |
 | 16E | Clinician redesign -- final verification (refinement) | Not started |
 
@@ -1281,6 +1287,78 @@ just the mocked automated suite -- see below.
       account has credits again** -- not yet done for all 5 patients x all 10 questions; see
       Next Steps.
 
+**Testing workflow change (start of Phase 16C, per explicit user instruction)**: to keep
+iteration fast for the remaining sub-phases, (1) Docker verification is deferred to the final
+sub-phase (16E) instead of repeated every sub-phase; (2) `pytest-xdist` was installed
+(`requirements.txt`) so tests can run in parallel (`-n auto`); (3) every test that runs a real
+ML pipeline (Bio_ClinicalBERT, the wearable LSTM, or PLINK/SnpEff/gseapy) is now marked
+`@pytest.mark.slow` (registered in a new `pytest.ini`), so `-m "not slow"` skips them during
+development; (4) the full suite, including slow tests, still runs once before every commit, and
+the privacy/no-names/citation-whitelist tests are always run regardless of marker filtering.
+Markers had to be added as plain `@pytest.mark.slow` decorators on each test function, not
+dynamically inside a shared fixture (the more "elegant"-looking option) -- `-m` deselection
+happens at collection time, before any fixture body ever runs, so a marker added inside a
+fixture can't actually prevent `-m "not slow"` from still triggering that fixture's slow setup
+for any other, unmarked test in the same file that depends on it. Marked 79 tests across
+`test_emr_pipeline.py`, `test_wearable_pipeline.py`, `test_genomics_pipeline.py`,
+`test_digital_twin_orchestrate.py`, `test_governance.py`, and `test_simulated_gap_demo.py` --
+including the real-pipeline-dependent privacy tests themselves (`test_no_phi_fields_remain_
+after_deidentification`, `test_phi_check_on_real_deidentified_emr_output_finds_no_actual_
+patient_identifiers`, `test_persisted_clinical_evidence_contains_no_raw_patient_identifiers`),
+since the pre-commit full-suite run (point 4 above) is what actually guarantees those always
+run, not a slow-marker exemption that would otherwise leave their shared pipeline fixtures
+running anyway for no benefit. `-m "not slow"` cut the local suite from ~267s to ~17s.
+
+**Phase 16C -- Clinician-facing redesign, new read endpoints**: `GET /patient/{id}/summary` and
+`GET /patient/{id}/timeline` -- the data behind the redesigned UI's "Summary" and "Timeline"
+tabs (16D). Both are plain reads, no reasoning or LLM involvement (that's 16B's separate
+capability); both build on the same persisted EMR evidence (`clinical_events`/`clinical_notes`,
+Phase 16A) Ask already reads from, so all three (Summary/Timeline/Ask) now present a
+consistent view of a patient's data.
+- [x] `src/digital_twin/clinical_evidence.py` gained `get_clean_clinical_events()` --
+      `get_clinical_events()` minus the note-derived diagnosis/medication noise Phase 16B's
+      real bug #1 found, now defined once, in the one module that persists and retrieves this
+      data, rather than re-implemented inline in `src/patient_qa/tools.py`. `PatientToolkit.
+      get_conditions()`/`get_medications()` were refactored to call this shared helper instead
+      of duplicating the filter -- same behavior, one less place for that rule to drift.
+- [x] `src/digital_twin/patient_summary.py` (new) -- `build_patient_summary()`: distinct
+      conditions/medications, each labeled with when it was *first* recorded (the earliest-
+      dated occurrence of that exact text, not every later encounter re-mentioning it); symptoms;
+      a one-line wearable summary paired with its own fixed "not a pain measure" caveat; a
+      one-line genetics summary -- the user's own required exact wording,
+      `"No notable findings in the genetic data available."`, whenever there's no elevated
+      pathway signal, paired with a small-sample-data caveat -- never a blank box for either
+      domain; a short, single-sentence data-gaps note naming only which domains are flagged
+      (`None` if nothing is, so the UI can skip the line entirely); the fixed advisory-only
+      notice. `build_patient_timeline()`: every clean clinical event plus every note, merged
+      into one chronological list (undated last) -- the full historical record, as opposed to
+      the Summary card's deduped "current state" view.
+- [x] `GET /patient/{id}/summary` / `GET /patient/{id}/timeline` (`api/main.py`) -- both 404
+      for an unknown patient; Timeline returns `entries: []` (not 404) for a twin that exists
+      but has no persisted EMR evidence, a real, already-encountered case (every twin assembled
+      before Phase 16A). Timeline entries reuse `AskSourceResponse`'s shape (`api/schemas.py`)
+      -- the same evidence-record shape Ask's sources already are, so the eventual UI (16D) can
+      share one "evidence panel" rendering component across both Ask and Timeline rather than
+      needing two.
+- [x] Tests: `tests/test_digital_twin.py` (+10) -- `get_clean_clinical_events()`'s filter;
+      `summarize_conditions()`'s earliest-occurrence and dated-over-undated preference logic;
+      `summarize_data_gaps()`'s flagged-domain listing and `None` case; `build_patient_summary`/
+      `build_patient_timeline`'s `None`-for-unknown-patient case and chronological merge.
+      `tests/test_api.py` (+15) -- both endpoints' 200 shape against real-shaped fixture data
+      (including the genetics "no notable findings" and wearable "no data" exact-text cases,
+      and the data-gaps-note-is-`None`-when-clean case), the noise-exclusion regression for
+      both, 404s, cross-patient isolation, and extended the existing real-database identifier-
+      leak test to cover both new endpoints across all 5 real patients (still passes).
+- [x] Verified end-to-end outside pytest against the real database for all 5 real patients
+      before writing the formal tests: conditions/medications correctly deduped with plausible
+      onset displays (e.g. `"age 48 (17 years ago)"`), genetics/wearable one-liners correct,
+      `data_gaps_note` correctly naming the real, already-known wearable gap (Phase 16A's
+      backfill), Timeline returning the full 503-entry merged record for patient-1 including
+      real de-identified `<PHI>`/`<DATE_TIME>` placeholder text (the correct, safe
+      representation of already-scrubbed content, not a leak).
+- [x] No Docker verification this sub-phase -- deferred to 16E per the new testing workflow
+      (no schema change here either, so nothing would have required it anyway).
+
 ## Test Status
 
 Verified in both environments:
@@ -1682,6 +1760,33 @@ notes above were actually found, not in the mocked suite):
    enabled but no API key now correctly returns 503 (was 500) -- all three confirmed via direct
    `curl` against the running container, not just inferred from the code change.
 
+**Phase 16C -- Clinician redesign, new read endpoints (2026-11-11)**, 25 new tests (10 in
+`test_digital_twin.py`, 15 in `test_api.py`) -- first phase under the new testing workflow
+(Docker deferred to 16E; slow tests marked and skippable):
+
+Local venv, fast subset only (`-m "not slow"`, the dev-loop default from here on):
+```
+210 passed, 79 deselected in 17.17s
+```
+
+Local venv, full suite including slow tests (required once before this commit, per the new
+workflow):
+```
+289 passed in 261.14s (0:04:21)
+```
+
+All 289 tests, across all fourteen test files, pass. No Docker run this sub-phase (deferred to
+16E) and no schema change either, so nothing was skipped that mattered. The privacy/no-names/
+citation-whitelist tests were also run explicitly and separately mid-phase (not just as part of
+the final full run) after refactoring the shared note-derived-noise filter into
+`get_clean_clinical_events()`, since that refactor touched code both Q&A's citation path and
+the new endpoints depend on.
+
+Also verified end-to-end outside pytest against the real database for all 5 real patients
+before writing the formal tests -- see this phase's completed notes above for the specific
+values checked (onset displays, genetics/wearable one-liners, the real wearable data-gap note,
+the 503-entry Timeline for patient-1 including real de-identified placeholder text).
+
 ## Known Issues / Blockers
 
 - `POST /patient/{id}/ask` (Phase 16B) is the first endpoint in this API that costs real money
@@ -1838,17 +1943,14 @@ notes above were actually found, not in the mocked suite):
 ## Next Steps
 
 - **In progress: Phase 16 (clinician-facing redesign + per-patient Ask).** 16A (data
-  foundation) and 16B (patient Q&A backend) are complete -- see their own completed notes and
-  Test Status above. Remaining, per the approved plan, one sub-phase at a time with a result
-  shown before the next starts:
+  foundation), 16B (patient Q&A backend), and 16C (new read endpoints) are complete -- see
+  their own completed notes and Test Status above. Remaining, per the approved plan, one
+  sub-phase at a time with a result shown before the next starts:
   - **Carried over from 16B:** re-run `scripts/run_patient_qa_question_sweep.py` to completion
     (all 5 patients x all 10 questions) once the Anthropic account has credits again -- it ran
     out partway through patient-4 while verifying this phase (see Known Issues); the bug it
-    was built to catch is already found and fixed, this is just finishing the verification.
-  - **16C -- new read endpoints:** `GET /patient/{id}/summary` (plain-language card: conditions
-    with age-at-onset, current medications, one-line wearable/genetics summaries, "no notable
-    findings" wording for a genetics domain with no signal, never a blank box) and
-    `GET /patient/{id}/timeline`.
+    was built to catch is already found and fixed, this is just finishing the verification. Not
+    run again in 16C (explicit user instruction: don't run the live sweep unless asked).
   - **16D -- UI redesign:** tabs become `Summary | Ask | Timeline | AI insights (research
     only) | Advanced`. Hypotheses moves into AI insights with a research-only label; Audit
     Log, Search, the Simulated Gaps Demo, and pipeline-version/embedding technical detail move

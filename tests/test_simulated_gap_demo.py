@@ -5,9 +5,12 @@ domain's missing-data detector genuinely fires on the gap that was injected into
 runs against a throwaway tmp_path -- never data/raw/ or data/processed/twin.db.
 """
 
+import pytest
+
 from scripts.run_simulated_gap_demo import LABEL, run_simulated_gap_demo
 
 
+@pytest.mark.slow
 def test_run_simulated_gap_demo_flags_the_injected_gap_in_every_domain(tmp_path):
     result = run_simulated_gap_demo(tmp_path)
 

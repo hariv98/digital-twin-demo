@@ -40,6 +40,7 @@ def db():
         session.close()
 
 
+@pytest.mark.slow
 def test_orchestrate_twin_for_patient_end_to_end(db):
     twin = orchestrate_twin_for_patient(
         db,
@@ -114,6 +115,7 @@ def test_orchestrate_twin_for_patient_end_to_end(db):
     assert any(n.resource_id for n in notes)
 
 
+@pytest.mark.slow
 def test_persisted_clinical_evidence_contains_no_raw_patient_identifiers(db):
     """The persisted clinical_events/clinical_notes rows are the new patient Q&A feature's
     evidence source -- this confirms that evidence is as free of this patient's real

@@ -41,12 +41,14 @@ def plink_outputs(vcf_path, samples, tmp_path_factory):
     return assoc_path, eigenvec_path
 
 
+@pytest.mark.slow
 def test_plink_runs_without_errors(plink_outputs):
     assoc_path, eigenvec_path = plink_outputs
     assert assoc_path.exists()
     assert eigenvec_path.exists()
 
 
+@pytest.mark.slow
 def test_plink_pca_covers_all_samples(plink_outputs, samples):
     _, eigenvec_path = plink_outputs
     ancestry = parse_pca_results(eigenvec_path)
@@ -64,6 +66,7 @@ def enrichments(annotations):
     return run_pathway_enrichment(annotations, PIPELINE_VERSION)
 
 
+@pytest.mark.slow
 def test_gseapy_runs_without_errors(enrichments):
     assert len(enrichments) > 0
     for enrichment in enrichments:
@@ -75,10 +78,12 @@ def profiles():
     return run_genomics_pipeline(raw_dir=RAW_DIR)
 
 
+@pytest.mark.slow
 def test_five_samples_processed(profiles):
     assert len(profiles) == 5
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("index", range(5))
 def test_pathway_score_vector_expected_length(profiles, index):
     profile = profiles[index]
@@ -86,6 +91,7 @@ def test_pathway_score_vector_expected_length(profiles, index):
     assert profile.embedding.shape == (expected_length,)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("index", range(5))
 def test_traceability_fields_present(profiles, index):
     profile = profiles[index]
@@ -98,6 +104,7 @@ def test_traceability_fields_present(profiles, index):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("index", range(5))
 def test_summarize_pathway_profile_labels_every_pathway_by_name(profiles, index):
     profile = profiles[index]
@@ -139,6 +146,7 @@ def test_detect_missing_genomics_data_flags_nothing_when_every_call_present():
     assert result == {"missing": [], "flagged": False, "imputed": False}
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("index", range(5))
 def test_run_genomics_pipeline_sets_missing_data_on_every_profile(profiles, index):
     """End-to-end, real pipeline output: every profile carries a missing_data dict, always with

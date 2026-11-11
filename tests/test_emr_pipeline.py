@@ -37,10 +37,12 @@ def raw_records(bundle_paths):
     return {path: load_patient_bundle(path, "test-raw", notes_dir=NOTES_DIR) for path in bundle_paths}
 
 
+@pytest.mark.slow
 def test_five_patients_processed(pipeline_results):
     assert len(pipeline_results) == 5
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("index", range(5))
 def test_clinical_state_vector_nonempty_and_correctly_shaped(pipeline_results, index):
     vector = pipeline_results[index]["clinical_state_vector"]
@@ -48,6 +50,7 @@ def test_clinical_state_vector_nonempty_and_correctly_shaped(pipeline_results, i
     assert np.any(vector != 0)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("index", range(5))
 def test_traceability_fields_present(pipeline_results, index):
     result = pipeline_results[index]
@@ -58,6 +61,7 @@ def test_traceability_fields_present(pipeline_results, index):
         assert event.pipeline_version == result["pipeline_version"]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("index", range(5))
 def test_no_phi_fields_remain_after_deidentification(pipeline_results, bundle_paths, raw_records, index):
     result = pipeline_results[index]
@@ -120,6 +124,7 @@ def test_summarize_clinical_events_excludes_note_derived_diagnoses_and_medicatio
     assert summary["symptoms"] == ["headache"]
 
 
+@pytest.mark.slow
 def test_run_emr_pipeline_for_patient_includes_labeled_clinical_summary(pipeline_results):
     """End-to-end, real pipeline output: clinical_summary sits alongside the opaque
     clinical_state_vector, and at least one real patient has non-trivial extracted content."""
@@ -162,6 +167,7 @@ def test_detect_missing_emr_data_flags_nothing_when_everything_present():
     assert result == {"missing": [], "flagged": False, "imputed": False}
 
 
+@pytest.mark.slow
 def test_run_emr_pipeline_for_patient_includes_missing_data(pipeline_results):
     """End-to-end, real pipeline output: every result carries a missing_data key, always with
     imputed=False (detection/flagging only, this project never fills in a missing EMR value)."""
@@ -220,6 +226,7 @@ def test_extract_sex_returns_none_when_neither_is_present():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_run_emr_pipeline_for_patient_never_returns_a_birth_date(pipeline_results):
     """The actual privacy guarantee this phase is built on: birthDate is read once, used only
     for age math inside the pipeline function, and never appears in anything it returns."""
@@ -227,6 +234,7 @@ def test_run_emr_pipeline_for_patient_never_returns_a_birth_date(pipeline_result
         assert "birthDate" not in result["demographics"]
 
 
+@pytest.mark.slow
 def test_run_emr_pipeline_for_patient_includes_demographics_summary(pipeline_results):
     for result in pipeline_results:
         summary = result["demographics_summary"]
@@ -236,6 +244,7 @@ def test_run_emr_pipeline_for_patient_includes_demographics_summary(pipeline_res
         assert 0 <= summary["current_age_years"] <= 120
 
 
+@pytest.mark.slow
 def test_run_emr_pipeline_for_patient_annotates_event_ages_and_resource_ids(pipeline_results):
     for result in pipeline_results:
         dated_structured_events = [e for e in result["timeline"] if e.source == "structured" and e.date]
@@ -246,6 +255,7 @@ def test_run_emr_pipeline_for_patient_annotates_event_ages_and_resource_ids(pipe
             assert event.resource_id  # every structured FHIR resource has an .id
 
 
+@pytest.mark.slow
 def test_run_emr_pipeline_for_patient_annotates_note_ages_and_resource_ids(pipeline_results):
     for result in pipeline_results:
         dated_notes = [n for n in result["notes"] if n.date]

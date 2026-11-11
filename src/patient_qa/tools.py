@@ -16,7 +16,7 @@ handed back over the course of one conversation (see `PatientToolkit.surfaced_ev
 
 from sqlalchemy.orm import Session
 
-from src.digital_twin.clinical_evidence import get_clinical_events, get_clinical_notes
+from src.digital_twin.clinical_evidence import get_clean_clinical_events, get_clinical_events, get_clinical_notes
 from src.digital_twin.retrieval import DOMAINS, get_twin, get_twin_domain
 from src.digital_twin.models import ClinicalEventRecord, ClinicalNoteRecord
 
@@ -63,27 +63,18 @@ class PatientToolkit:
         return records
 
     def get_conditions(self) -> list[dict]:
-        """Structured (FHIR-coded) diagnosis events only -- note-derived diagnosis matches use
-        nlp_extraction.py's "first significant word" heuristic, which occasionally produces a
-        generic non-clinical word ("history", "social") instead of an actual diagnosis (see
-        that module's own docstring, and src/emr_pipeline/summary.py's identical filter for the
-        plain-language summary card). Harmless diluted into an embedding mean-pool; actively
-        misleading as a citable "condition" here -- found the hard way running
-        scripts/run_patient_qa_question_sweep.py against the real data for the first time:
-        before this filter, this tool call alone returned 752 "conditions" for one real patient
-        (vs. 43 once filtered), and Claude correctly judged a wall of noise like that didn't
-        clearly answer the question rather than confidently (and wrongly) citing garbage."""
-        events = get_clinical_events(self.db, self.patient_id, self.version)
-        return self._remember(
-            [_event_evidence(e) for e in events if e.event_type == "diagnosis" and e.source == "structured"]
-        )
+        """Excludes note-derived diagnosis noise -- see
+        src.digital_twin.clinical_evidence.get_clean_clinical_events()'s own docstring for why
+        (the real bug this exact filter fixed, found running
+        scripts/run_patient_qa_question_sweep.py against real data: 752 "conditions" for one
+        real patient before this filter, 43 after)."""
+        events = get_clean_clinical_events(self.db, self.patient_id, self.version)
+        return self._remember([_event_evidence(e) for e in events if e.event_type == "diagnosis"])
 
     def get_medications(self) -> list[dict]:
-        """Structured-only, same rationale as get_conditions() above."""
-        events = get_clinical_events(self.db, self.patient_id, self.version)
-        return self._remember(
-            [_event_evidence(e) for e in events if e.event_type == "medication" and e.source == "structured"]
-        )
+        """Same filter as get_conditions() above."""
+        events = get_clean_clinical_events(self.db, self.patient_id, self.version)
+        return self._remember([_event_evidence(e) for e in events if e.event_type == "medication"])
 
     def get_symptoms(self) -> list[dict]:
         events = get_clinical_events(self.db, self.patient_id, self.version)

@@ -237,3 +237,56 @@ class AskResponse(BaseModel):
     found: bool
     answer: str
     sources: list[AskSourceResponse]
+
+
+class PatientConditionResponse(BaseModel):
+    """One entry in PatientSummaryResponse.conditions -- the earliest-recorded occurrence of a
+    distinct diagnosis ("current conditions with when each started"), never the raw calendar
+    date by default (see `date_display`, src.governance.time_display.format_event_date())."""
+
+    text: str
+    date: str | None
+    date_display: str
+    evidence_id: str
+
+
+class PatientMedicationResponse(BaseModel):
+    """Same shape as PatientConditionResponse, for medications."""
+
+    text: str
+    date: str | None
+    date_display: str
+    evidence_id: str
+
+
+class PatientSummaryResponse(BaseModel):
+    """GET /patient/{id}/summary -- the plain-language landing-page card
+    (src.digital_twin.patient_summary.build_patient_summary()): current conditions with onset,
+    current medications, symptoms, one-line wearable/genetics summaries (each paired with its
+    own caveat -- "not a pain measure" for wearable, the small-sample-data note for genetics),
+    a short data-gaps note (None if nothing is flagged), and the fixed advisory-only notice.
+    Never a patient name -- only `patient_id` (already pseudonymous) plus whatever
+    GET /patient/{id}/... endpoints already expose about sex/age."""
+
+    patient_id: str
+    version: int
+    conditions: list[PatientConditionResponse]
+    medications: list[PatientMedicationResponse]
+    symptoms: list[str]
+    wearable_summary: str
+    wearable_caveat: str
+    genetics_summary: str
+    genetics_caveat: str
+    data_gaps_note: str | None
+    advisory_notice: str
+
+
+class PatientTimelineResponse(BaseModel):
+    """GET /patient/{id}/timeline -- every clean clinical event plus every note, merged into
+    one chronological list (src.digital_twin.patient_summary.build_patient_timeline()) --
+    reuses AskSourceResponse's shape, since this is the same kind of evidence record the Ask
+    feature's sources already are, just browsable directly rather than only reachable via a
+    citation."""
+
+    patient_id: str
+    entries: list[AskSourceResponse]

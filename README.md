@@ -189,6 +189,13 @@ already-computed, already-stored data.
   only in that patient's own stored records (see "Patient Q&A" below). The **only** endpoint in
   this API that calls Claude live, on request. `403` if disabled, `404` for an unknown patient,
   `429` if the rate limit is exceeded, `503` if enabled but no `ANTHROPIC_API_KEY` is configured.
+- `GET /patient/{id}/summary` -- the plain-language landing-page card: current conditions with
+  when each started, current medications, symptoms, one-line wearable/genetics summaries (each
+  paired with its own caveat), and a short data-gaps note. `404` for an unknown patient.
+- `GET /patient/{id}/timeline` -- every clean clinical event plus de-identified note excerpt,
+  merged into one chronological list -- the full historical record, as opposed to `/summary`'s
+  deduped "current state" view. `404` for an unknown patient; `entries: []` (not 404) for a
+  patient with a twin but no persisted EMR evidence.
 
 Every full-twin/per-domain/trace response also carries `missing_data` (that domain's own
 missing-data detector output, `{"missing": [...], "flagged": bool, "imputed": false}` -- see

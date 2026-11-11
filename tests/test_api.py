@@ -373,6 +373,191 @@ def test_identity_mapping_endpoint_returns_404_when_none_recorded(client):
 
 
 # ---------------------------------------------------------------------------
+# GET /patient/{id}/summary
+# ---------------------------------------------------------------------------
+
+
+def test_summary_endpoint_returns_200_with_conditions_and_caveats(client, seeded_twin_with_events):
+    response = client.get("/patient/patient-test/summary")
+    assert response.status_code == 200
+
+    data = response.json()
+    assert data["patient_id"] == "patient-test"
+    assert data["version"] == 1
+    assert len(data["conditions"]) == 1
+    condition = data["conditions"][0]
+    assert condition["text"] == "Fibromyalgia"
+    assert condition["date"] == "2018-01-01"
+    assert condition["evidence_id"] == "clinical_event:1"
+    assert condition["date_display"]  # a relative/age display string; exact wording not asserted here
+    assert data["medications"] == []  # no medication clinical_event persisted by this fixture
+    assert data["symptoms"] == []
+    assert data["wearable_caveat"] == "This is a stress/activity estimate from wearable sensor data, not a measure of pain."
+    assert "moderate autonomic/stress activation" in data["wearable_summary"].lower()
+    # GENOMIC_SUMMARY's pathway_scores has a nonzero "Drug metabolism" score -- real signal, not the "no notable findings" case.
+    assert "Drug metabolism" in data["genetics_summary"]
+    assert data["genetics_caveat"] == "This demo uses a small sample genetic file, not a full clinical genetic panel."
+    assert data["data_gaps_note"] is not None and "wearable" in data["data_gaps_note"]
+    assert data["advisory_notice"] == "Retrospective, advisory-only research tool -- not for real-time clinical decision-making."
+
+
+def test_summary_endpoint_genetics_says_no_notable_findings_when_no_signal(client, db_session):
+    assemble_and_store_twin(
+        db_session, patient_id="patient-test", emr_embedding=EMR_EMBEDDING, emr_pipeline_version="emr-v0.1.0",
+        emr_summary=EMR_SUMMARY, genomic_embedding=GENOMIC_EMBEDDING, genomic_pipeline_version="genomics-v0.1.0",
+        genomic_summary={"pathway_scores": {"Drug metabolism": 0.0}, "ancestry_pcs": [0.0]},
+        wearable_embedding=WEARABLE_EMBEDDING, wearable_pipeline_version="wearable-v0.1.0",
+        wearable_summary=WEARABLE_SUMMARY,
+    )
+
+    response = client.get("/patient/patient-test/summary")
+    assert response.status_code == 200
+    assert response.json()["genetics_summary"] == "No notable findings in the genetic data available."
+
+
+def test_summary_endpoint_wearable_says_no_data_when_domain_missing(client, db_session):
+    assemble_and_store_twin(
+        db_session, patient_id="patient-test", emr_embedding=EMR_EMBEDDING, emr_pipeline_version="emr-v0.1.0",
+        emr_summary=EMR_SUMMARY, genomic_embedding=GENOMIC_EMBEDDING, genomic_pipeline_version="genomics-v0.1.0",
+        genomic_summary=GENOMIC_SUMMARY, wearable_embedding=WEARABLE_EMBEDDING,
+        wearable_pipeline_version="wearable-v0.1.0",
+        wearable_summary={"mean_activation_score": None, "max_activation_score": None, "num_windows": 0, "interpretation": "n/a"},
+    )
+
+    response = client.get("/patient/patient-test/summary")
+    assert response.status_code == 200
+    assert response.json()["wearable_summary"] == "No wearable data available for this patient."
+
+
+def test_summary_endpoint_data_gaps_note_is_none_when_nothing_flagged(client, db_session):
+    assemble_and_store_twin(
+        db_session, patient_id="patient-test", emr_embedding=EMR_EMBEDDING, emr_pipeline_version="emr-v0.1.0",
+        emr_summary=EMR_SUMMARY, emr_missing_data={"missing": [], "flagged": False, "imputed": False},
+        genomic_embedding=GENOMIC_EMBEDDING, genomic_pipeline_version="genomics-v0.1.0", genomic_summary=GENOMIC_SUMMARY,
+        genomic_missing_data={"missing": [], "flagged": False, "imputed": False},
+        wearable_embedding=WEARABLE_EMBEDDING, wearable_pipeline_version="wearable-v0.1.0", wearable_summary=WEARABLE_SUMMARY,
+        wearable_missing_data={"missing": [], "flagged": False, "imputed": False},
+    )
+
+    response = client.get("/patient/patient-test/summary")
+    assert response.status_code == 200
+    assert response.json()["data_gaps_note"] is None
+
+
+def test_summary_endpoint_excludes_note_derived_heuristic_noise(client, db_session):
+    assemble_and_store_twin(
+        db_session, patient_id="patient-test", emr_embedding=EMR_EMBEDDING, emr_pipeline_version="emr-v0.1.0",
+        emr_summary=EMR_SUMMARY, genomic_embedding=GENOMIC_EMBEDDING, genomic_pipeline_version="genomics-v0.1.0",
+        genomic_summary=GENOMIC_SUMMARY, wearable_embedding=WEARABLE_EMBEDDING,
+        wearable_pipeline_version="wearable-v0.1.0", wearable_summary=WEARABLE_SUMMARY,
+    )
+    persist_clinical_events(
+        db_session, patient_id="patient-test", twin_version=1, pipeline_version="emr-v0.1.0",
+        timeline=[
+            ClinicalEvent(patient_id="patient-test", pipeline_version="emr-v0.1.0", event_type="diagnosis",
+                           text="Fibromyalgia", source="structured", date="2018-01-01", resource_id="cond-1"),
+            ClinicalEvent(patient_id="patient-test", pipeline_version="emr-v0.1.0", event_type="diagnosis",
+                           text="history", source="note", date="2018-01-01"),  # the real noise pattern
+        ],
+        notes=[],
+    )
+
+    response = client.get("/patient/patient-test/summary")
+    assert response.status_code == 200
+    conditions = response.json()["conditions"]
+    assert [c["text"] for c in conditions] == ["Fibromyalgia"]
+
+
+def test_summary_endpoint_returns_404_for_unknown_patient(client):
+    response = client.get("/patient/no-such-patient/summary")
+    assert response.status_code == 404
+
+
+def test_summary_endpoint_never_returns_another_patients_data(client, db_session):
+    assemble_and_store_twin(
+        db_session, patient_id="patient-A", emr_embedding=[1.0], emr_pipeline_version="emr-v0.1.0",
+        emr_summary={"diagnoses": [], "medications": [], "symptoms": []}, genomic_embedding=[1.0],
+        genomic_pipeline_version="genomics-v0.1.0", genomic_summary=GENOMIC_SUMMARY, wearable_embedding=[1.0],
+        wearable_pipeline_version="wearable-v0.1.0", wearable_summary=WEARABLE_SUMMARY,
+    )
+    persist_clinical_events(
+        db_session, patient_id="patient-A", twin_version=1, pipeline_version="emr-v0.1.0",
+        timeline=[ClinicalEvent(patient_id="patient-A", pipeline_version="emr-v0.1.0", event_type="diagnosis",
+                                 text="Fibromyalgia", source="structured", date="2018-01-01", resource_id="c1")],
+        notes=[],
+    )
+    assemble_and_store_twin(
+        db_session, patient_id="patient-B", emr_embedding=[1.0], emr_pipeline_version="emr-v0.1.0",
+        emr_summary={"diagnoses": [], "medications": [], "symptoms": []}, genomic_embedding=[1.0],
+        genomic_pipeline_version="genomics-v0.1.0", genomic_summary=GENOMIC_SUMMARY, wearable_embedding=[1.0],
+        wearable_pipeline_version="wearable-v0.1.0", wearable_summary=WEARABLE_SUMMARY,
+    )
+    persist_clinical_events(
+        db_session, patient_id="patient-B", twin_version=1, pipeline_version="emr-v0.1.0",
+        timeline=[ClinicalEvent(patient_id="patient-B", pipeline_version="emr-v0.1.0", event_type="diagnosis",
+                                 text="Essential hypertension", source="structured", date="2018-01-01", resource_id="c2")],
+        notes=[],
+    )
+
+    response = client.get("/patient/patient-A/summary")
+    assert response.status_code == 200
+    assert "Essential hypertension" not in response.text
+    assert "patient-B" not in response.text
+
+
+# ---------------------------------------------------------------------------
+# GET /patient/{id}/timeline
+# ---------------------------------------------------------------------------
+
+
+def test_timeline_endpoint_returns_chronological_entries(client, seeded_twin_with_events):
+    response = client.get("/patient/patient-test/timeline")
+    assert response.status_code == 200
+
+    data = response.json()
+    assert data["patient_id"] == "patient-test"
+    assert len(data["entries"]) == 1
+    entry = data["entries"][0]
+    assert entry["evidence_id"] == "clinical_event:1"
+    assert entry["domain"] == "emr"
+    assert entry["record_type"] == "diagnosis"
+    assert entry["text"] == "Fibromyalgia"
+    assert entry["date"] == "2018-01-01"
+    assert entry["date_display"]
+    assert entry["resource_id"] == "cond-1"
+
+
+def test_timeline_endpoint_returns_empty_entries_when_twin_exists_but_no_evidence_persisted(client, seeded_twin):
+    """Distinct from 404 -- a twin assembled before Phase 16A persisted EMR evidence (or one
+    with no EMR data at all) still has a valid Timeline, just an empty one."""
+    response = client.get("/patient/patient-test/timeline")
+    assert response.status_code == 200
+    assert response.json() == {"patient_id": "patient-test", "entries": []}
+
+
+def test_timeline_endpoint_returns_404_for_unknown_patient(client):
+    response = client.get("/patient/no-such-patient/timeline")
+    assert response.status_code == 404
+
+
+def test_timeline_endpoint_excludes_note_derived_heuristic_noise(client, seeded_twin_with_events, db_session):
+    persist_clinical_events(
+        db_session, patient_id="patient-test", twin_version=1, pipeline_version="emr-v0.1.0",
+        timeline=[
+            ClinicalEvent(patient_id="patient-test", pipeline_version="emr-v0.1.0", event_type="diagnosis",
+                           text="history", source="note", date="2018-01-01"),
+        ],
+        notes=[],
+    )
+
+    response = client.get("/patient/patient-test/timeline")
+    assert response.status_code == 200
+    texts = [e["text"] for e in response.json()["entries"]]
+    assert "history" not in texts
+    assert "Fibromyalgia" in texts
+
+
+# ---------------------------------------------------------------------------
 # GET /patient/{id}/hypotheses
 # ---------------------------------------------------------------------------
 
@@ -825,6 +1010,8 @@ def test_api_responses_never_leak_a_raw_patient_identifier_end_to_end():
             f"/patient/{patient_id}/trace/genomic",
             f"/patient/{patient_id}/trace/wearable",
             f"/patient/{patient_id}/identity-mapping",
+            f"/patient/{patient_id}/summary",
+            f"/patient/{patient_id}/timeline",
         ):
             response = real_client.get(path)
             assert response.status_code == 200

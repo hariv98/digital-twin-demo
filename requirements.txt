@@ -37,4 +37,5 @@ python-dotenv
 
 # Testing
 pytest
+pytest-xdist
 httpx

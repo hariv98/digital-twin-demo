@@ -6,11 +6,18 @@ from sqlalchemy.orm import sessionmaker
 from src.db.base import Base
 from src.digital_twin.assembly import assemble_and_store_twin
 from src.digital_twin.clinical_evidence import (
+    get_clean_clinical_events,
     get_clinical_event_by_id,
     get_clinical_events,
     get_clinical_note_by_id,
     get_clinical_notes,
     persist_clinical_events,
+)
+from src.digital_twin.patient_summary import (
+    build_patient_summary,
+    build_patient_timeline,
+    summarize_conditions,
+    summarize_data_gaps,
 )
 from src.digital_twin.retrieval import get_twin, get_twin_domain, search_twins
 from src.emr_pipeline.models import ClinicalEvent, ClinicalNote
@@ -383,10 +390,12 @@ def test_twin_demographics_defaults_to_none_when_not_passed(db):
 # ---------------------------------------------------------------------------
 
 
-def _event(event_type="diagnosis", text="Fibromyalgia", date="2018-01-01", age=34, resource_id="res-1") -> ClinicalEvent:
+def _event(
+    event_type="diagnosis", text="Fibromyalgia", date="2018-01-01", age=34, resource_id="res-1", source="structured",
+) -> ClinicalEvent:
     return ClinicalEvent(
         patient_id=PATIENT_ID, pipeline_version="emr-v0.1.0", event_type=event_type, text=text,
-        source="structured", date=date, age_at_event_years=age, resource_id=resource_id,
+        source=source, date=date, age_at_event_years=age, resource_id=resource_id,
     )
 
 
@@ -492,3 +501,101 @@ def test_get_clinical_event_by_id_and_note_by_id(db):
     assert get_clinical_note_by_id(db, note_row.id).excerpt == "de-identified excerpt text"
     assert get_clinical_event_by_id(db, 999999) is None
     assert get_clinical_note_by_id(db, 999999) is None
+
+
+def test_get_clean_clinical_events_excludes_note_derived_diagnosis_and_medication_noise(db):
+    persist_clinical_events(
+        db, PATIENT_ID, twin_version=1, pipeline_version="emr-v0.1.0",
+        timeline=[
+            _event(event_type="diagnosis", text="Fibromyalgia", source="structured", resource_id="c1"),
+            _event(event_type="diagnosis", text="social", source="note", resource_id=None),
+            _event(event_type="medication", text="Metformin", source="structured", resource_id="m1"),
+            _event(event_type="medication", text="metformin", source="note", resource_id=None),
+            _event(event_type="symptom", text="back pain", source="note", resource_id=None),
+        ],
+        notes=[],
+    )
+
+    clean_texts = {e.text for e in get_clean_clinical_events(db, PATIENT_ID, version=1)}
+
+    assert clean_texts == {"Fibromyalgia", "Metformin", "back pain"}  # "social"/"metformin" (note-derived) excluded
+
+
+# ---------------------------------------------------------------------------
+# patient_summary.py -- the plain-language Summary card and Timeline
+# ---------------------------------------------------------------------------
+
+
+def test_summarize_conditions_keeps_the_earliest_dated_occurrence_of_each_distinct_text(db):
+    """"When did this start" means the first time it was ever recorded, not a later encounter
+    re-mentioning the same condition."""
+    persist_clinical_events(
+        db, PATIENT_ID, twin_version=1, pipeline_version="emr-v0.1.0",
+        timeline=[
+            _event(text="Fibromyalgia", date="2020-01-01", resource_id="later"),
+            _event(text="Fibromyalgia", date="2015-01-01", resource_id="earlier"),
+            _event(text="Fibromyalgia", date="2022-01-01", resource_id="latest"),
+        ],
+        notes=[],
+    )
+
+    conditions = summarize_conditions(db, PATIENT_ID, version=1)
+
+    assert len(conditions) == 1
+    assert conditions[0]["date"] == "2015-01-01"
+    assert conditions[0]["evidence_id"] == "clinical_event:2"  # the "earlier" row, inserted second
+
+
+def test_summarize_conditions_prefers_a_dated_occurrence_over_an_undated_one(db):
+    persist_clinical_events(
+        db, PATIENT_ID, twin_version=1, pipeline_version="emr-v0.1.0",
+        timeline=[
+            _event(text="Fibromyalgia", date=None, resource_id="undated"),
+            _event(text="Fibromyalgia", date="2015-01-01", resource_id="dated"),
+        ],
+        notes=[],
+    )
+
+    conditions = summarize_conditions(db, PATIENT_ID, version=1)
+
+    assert len(conditions) == 1
+    assert conditions[0]["date"] == "2015-01-01"
+
+
+def test_summarize_data_gaps_lists_every_flagged_domain(db):
+    assemble_and_store_twin(
+        db, patient_id=PATIENT_ID, emr_embedding=np.array([1.0]), emr_pipeline_version="emr-v0.1.0",
+        emr_summary=EMR_SUMMARY_V1, emr_missing_data={"missing": ["x"], "flagged": True, "imputed": False},
+        genomic_embedding=np.array([1.0]), genomic_pipeline_version="genomics-v0.1.0",
+        genomic_summary=GENOMIC_SUMMARY_V1, genomic_missing_data={"missing": [], "flagged": False, "imputed": False},
+        wearable_embedding=np.array([1.0]), wearable_pipeline_version="wearable-v0.1.0",
+        wearable_summary=WEARABLE_SUMMARY_V1, wearable_missing_data={"missing": ["y"], "flagged": True, "imputed": False},
+    )
+
+    assert summarize_data_gaps(db, PATIENT_ID) == "Some data may be incomplete for: emr, wearable. See Timeline for detail."
+
+
+def test_summarize_data_gaps_returns_none_when_nothing_flagged(db):
+    _twin_v1(db)  # no missing_data passed -- all None, never "flagged"
+    assert summarize_data_gaps(db, PATIENT_ID) is None
+
+
+def test_build_patient_summary_returns_none_for_unknown_patient(db):
+    assert build_patient_summary(db, "no-such-patient") is None
+
+
+def test_build_patient_timeline_returns_none_for_unknown_patient(db):
+    assert build_patient_timeline(db, "no-such-patient") is None
+
+
+def test_build_patient_timeline_merges_events_and_notes_chronologically(db):
+    _twin_v1(db)
+    persist_clinical_events(
+        db, PATIENT_ID, twin_version=1, pipeline_version="emr-v0.1.0",
+        timeline=[_event(text="later event", date="2020-01-01")],
+        notes=[_note(date="2010-01-01")],
+    )
+
+    entries = build_patient_timeline(db, PATIENT_ID, version=1)
+
+    assert [e["text"] for e in entries] == ["de-identified excerpt text", "later event"]

@@ -32,12 +32,17 @@ from api.schemas import (
     HypothesisResponse,
     HypothesisSourcesResponse,
     IdentityMappingResponse,
+    PatientConditionResponse,
+    PatientMedicationResponse,
     PatientsResponse,
+    PatientSummaryResponse,
+    PatientTimelineResponse,
     SearchResponse,
     SimulatedGapDemoResponse,
 )
 from src.db.migrate import run_migrations_to_head
 from src.db.session import engine, get_db
+from src.digital_twin.patient_summary import build_patient_summary, build_patient_timeline
 from src.digital_twin.retrieval import DOMAINS, get_twin, get_twin_domain, list_patient_ids, search_twins
 from src.fusion_layer.formatting import embedding_id
 from src.fusion_layer.reasoning import get_anthropic_client
@@ -164,6 +169,45 @@ def get_identity_mapping(patient_id: str, db: Session = Depends(get_db)):
         mapped_at_relative=relative_time(mapping.mapped_at),
         disclaimer=DEMO_CONVENTION_DISCLAIMER,
     )
+
+
+@app.get("/patient/{patient_id}/summary", response_model=PatientSummaryResponse)
+def get_patient_summary(patient_id: str, db: Session = Depends(get_db)):
+    """The plain-language landing-page card (src.digital_twin.patient_summary) -- current
+    conditions with when each started, current medications, symptoms, one-line wearable/
+    genetics summaries, a short data-gaps note, and the fixed advisory-only notice. 404 if no
+    twin has been assembled for this patient yet."""
+    summary = build_patient_summary(db, patient_id)
+    if summary is None:
+        raise HTTPException(status_code=404, detail=f"No digital twin found for patient_id={patient_id!r}")
+
+    return PatientSummaryResponse(
+        patient_id=summary["patient_id"],
+        version=summary["version"],
+        conditions=[PatientConditionResponse(**c) for c in summary["conditions"]],
+        medications=[PatientMedicationResponse(**m) for m in summary["medications"]],
+        symptoms=summary["symptoms"],
+        wearable_summary=summary["wearable_summary"],
+        wearable_caveat=summary["wearable_caveat"],
+        genetics_summary=summary["genetics_summary"],
+        genetics_caveat=summary["genetics_caveat"],
+        data_gaps_note=summary["data_gaps_note"],
+        advisory_notice=summary["advisory_notice"],
+    )
+
+
+@app.get("/patient/{patient_id}/timeline", response_model=PatientTimelineResponse)
+def get_patient_timeline(patient_id: str, db: Session = Depends(get_db)):
+    """Every clean clinical event plus every note, merged into one chronological list
+    (src.digital_twin.patient_summary) -- the full historical record a clinician can browse,
+    as opposed to the Summary card's deduped "current state" view. 404 if no twin has been
+    assembled for this patient yet; `entries: []` (not 404) if a twin exists but has no EMR
+    evidence at all (e.g. assembled before Phase 16A persisted it)."""
+    entries = build_patient_timeline(db, patient_id)
+    if entries is None:
+        raise HTTPException(status_code=404, detail=f"No digital twin found for patient_id={patient_id!r}")
+
+    return PatientTimelineResponse(patient_id=patient_id, entries=[_format_source(e) for e in entries])
 
 
 @app.get("/patient/{patient_id}/hypotheses", response_model=HypothesesResponse)
