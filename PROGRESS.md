@@ -2,14 +2,17 @@
 
 ## Current Phase
 
-Phase 15 -- Identity-mapping table
+Phase 16A -- Clinician-facing redesign: data foundation (age/sex, persisted EMR timeline/notes,
+DISPLAY_DATES)
 
 ## Status
 
-Complete -- all 8 original phases, all four post-review refinements, and Phases 13-15 (query/
-trace layer, missing-data detection, identity-mapping table -- the first three of the five agreed
-fixes after Alembic) complete. Next up (per the agreed phase order): a real-1000-Genomes-data
-attempt and run-from-the-app actions behind an opt-in flag. See Next Steps.
+Phase 16 is a new, separately-scoped initiative (clinician-facing UI redesign + per-patient
+"Ask" question answering) building on top of Phases 13-15, broken into five sub-phases (A-E)
+per an explicit plan the user approved before any code was written. Phase 16A is complete;
+16B-16E (patient Q&A backend, new read endpoints, UI redesign, final verification) are not yet
+started. See this phase's own completed notes below for the full writeup, and Next Steps for
+what 16B-16E will build.
 
 | Phase | Name | Status |
 |---|---|---|
@@ -29,6 +32,11 @@ attempt and run-from-the-app actions behind an opt-in flag. See Next Steps.
 | 13 | Query/trace layer (refinement) | Complete |
 | 14 | Missing-data detection (refinement) | Complete |
 | 15 | Identity-mapping table (refinement) | Complete |
+| 16A | Clinician redesign -- data foundation (refinement) | Complete |
+| 16B | Clinician redesign -- patient Q&A backend (refinement) | Not started |
+| 16C | Clinician redesign -- new read endpoints (refinement) | Not started |
+| 16D | Clinician redesign -- UI redesign (refinement) | Not started |
+| 16E | Clinician redesign -- final verification (refinement) | Not started |
 
 ## Completed
 
@@ -1056,6 +1064,100 @@ new synthetic records)
       time) -- per the user's explicit instruction to document this honestly rather than let the
       Phase 13 fix read as a complete resolution.
 
+**Phase 16A -- Clinician-facing redesign, data foundation**: new initiative, requested
+separately from the five-fixes plan -- redesign the UI for a non-technical clinical user (a
+doctor or pharmacist) and add per-patient "Ask" question answering with traceable evidence. The
+identity-mapping phase (15) stays as-is; this is additive. Broken into 5 sub-phases (A-E) per a
+plan the user explicitly approved, with 4 design decisions confirmed up front (age-without-
+birthDate, labs included in the persisted timeline, Q&A audit logging scope, and that
+`POST /patient/{id}/ask` is a deliberate first exception to this API's "nothing runs on
+request" rule -- see 16B). Phase A is the data foundation: nothing user-facing changes yet.
+- [x] **Age without ever persisting a date of birth.** `src/emr_pipeline/deidentify.py` has
+      dropped `birthDate` outright since Phase 1 (`PHI_DEMOGRAPHIC_FIELDS`) -- correct per
+      Safe Harbor, but it meant nothing downstream could ever compute "age at onset" either,
+      since the one value that math needs was already gone. `src/emr_pipeline/
+      demographics_summary.py` (new) computes `age_in_years(birth_date, as_of)` once, at the
+      moment `run_emr_pipeline_for_patient()` still holds the raw, pre-scrub birthDate (read
+      into a bare local variable, used only for this arithmetic, never attached to any object
+      the function returns) -- the derived integer age is the only thing that ever survives
+      past that point. Safe-Harbor-consistent: age in years is a permitted demographic; a full
+      date of birth is not. `extract_sex()` (same module) prefers the US Core `birthsex`
+      extension over the general `gender` field, falling back to `gender` -- both already
+      survive de-identification unchanged (neither is in `PHI_DEMOGRAPHIC_FIELDS`), so this can
+      run on already-de-identified demographics.
+- [x] **`current_age_years` is anchored to the patient's own most recent recorded event/note
+      date, not "today".** There's no meaningful "today" for retrospective synthetic data --
+      only whenever this patient's own last recorded fact happened to occur (confirmed by the
+      user as an acceptable anchor for this historical synthetic demo; a real deployment over
+      live data would anchor to the actual current date instead).
+- [x] `src/emr_pipeline/models.py` -- `ClinicalEvent`/`ClinicalNote` each gained `resource_id`
+      (the source FHIR resource's own `.id` -- Condition/MedicationRequest/Observation/
+      DocumentReference -- the citation target patient Q&A evidence will point at) and
+      `age_at_event_years`/`age_at_note_years` (the only age representation either dataclass
+      ever carries). `fhir_loader.py`'s four resource-handler functions now capture
+      `resource.get("id")`; `nlp_extraction.py`'s note-derived events now carry their source
+      note's `resource_id` forward. Found and fixed a real bug while wiring this up:
+      `deidentify.py`'s `deidentify_patient_record()` rebuilds a fresh `ClinicalNote` per note
+      (to attach the scrubbed text) but wasn't carrying `resource_id` forward onto the rebuilt
+      object -- every note's resource_id was silently becoming `None` after de-identification,
+      caught immediately by testing against real data before it ever reached a persisted row.
+- [x] `src/governance/time_display.py` -- `DISPLAY_DATES` (env var, default `"relative"`) and
+      `format_event_date()`: `"age N (about M years ago)"` by default, never a real calendar
+      date; `DISPLAY_DATES=absolute` opts into showing the real (Synthea-synthetic) date
+      instead, acceptable only because nothing in this demo is a real person's real history.
+      Internally every date stays the real UTC/ISO string regardless of this setting -- it only
+      controls what a person-facing view ever renders.
+- [x] `src/digital_twin/models.py` -- `DigitalTwin` gained a `demographics` JSON column
+      (`{"sex", "current_age_years"}`, never a date of birth); two new tables,
+      `ClinicalEventRecord`/`ClinicalNoteRecord` -- the persisted EMR timeline/note evidence
+      that previously existed only transiently inside one `run_emr_pipeline_for_patient()` call
+      before being discarded once the embedding/summary/missing_data it fed were computed. Both
+      tied to `twin_version` (matching `DigitalTwin.version`), append-only, same convention as
+      every other table in this project. Lab events are persisted here (so a future "what was
+      their last glucose" question can be answered) even though Phase 9's plain-language
+      summary card still deliberately excludes them -- per the user's explicit confirmation.
+- [x] `src/digital_twin/clinical_evidence.py` (new) -- `persist_clinical_events()` (writes one
+      row per event/note, tagged with the twin version they belong to);
+      `get_clinical_events()`/`get_clinical_notes()` (default to the patient's current twin
+      version, sorted chronologically with undated last -- same ordering convention as
+      `timeline_builder.py`'s own `build_timeline()`); `get_clinical_event_by_id()`/
+      `get_clinical_note_by_id()` (direct lookups 16B's citation-whitelist check will use).
+      `src/digital_twin/assembly.py` gained an optional `demographics` kwarg;
+      `orchestrate.py`'s `orchestrate_twin_for_patient()` now calls `persist_clinical_events()`
+      right after assembling the twin, using the twin's own freshly-assigned version.
+- [x] `migrations/versions/c07eb8be84dc_...py` (generated via autogenerate against a copy of
+      the real DB, verified lossless on the copy first, then applied to the real
+      `data/processed/twin.db` for real).
+- [x] Backfilled all 5 real patients to a new version=4 twin (same positional demo-convention
+      pairing used since Phase 4; versions 1-3 and the 2 hypotheses citing version=1 untouched)
+      so the real database actually has demographics + persisted EMR evidence to build 16B-16D
+      against: 5647 `clinical_events` rows and 184 `clinical_notes` rows across the 5 patients,
+      each twin's `demographics` populated (e.g. patient-1: `{"sex": "M", "current_age_years":
+      65}`).
+- [x] Tests added across every new piece: `age_in_years()`'s boundary cases (exact/before/after
+      birthday, partial birthDate, malformed input, a reference date before birth);
+      `extract_sex()`'s birthsex-over-gender preference; `format_event_date()`'s relative vs.
+      absolute modes and every missing-data/missing-age combination;
+      `run_emr_pipeline_for_patient()` never returning a birthDate, and correctly annotating
+      every structured event's/note's age and resource_id against real patient data;
+      `persist_clinical_events()`/`get_clinical_events()`/`get_clinical_notes()`'s round-trip
+      correctness, append-only-across-versions behavior, chronological sorting, and by-id
+      lookups; an end-to-end orchestration test confirming `twin.demographics` and the
+      persisted evidence tables are both populated correctly for a real patient; a dedicated
+      real-data privacy sweep confirming no persisted `clinical_events`/`clinical_notes` row
+      contains any of that patient's actual raw identifiers (same deny-list convention as the
+      existing EMR-pipeline and API-level PHI checks, extended to this new table).
+- [x] Verified end-to-end in Docker across the established 3-scenario convention (schema-
+      affecting change): baked-in DB with no volume mount (direct query confirmed the backfilled
+      `demographics` and `clinical_events` row count are present); `docker compose up`'s
+      volume-mounted DB (same row-count check against the live host database); a genuinely
+      fresh `DATABASE_URL` with no existing file (confirmed all five migrations now run in
+      order from the log output -- baseline, `source_id`, `missing_data`, `identity_mappings`,
+      then this phase's `demographics`/`clinical_events`/`clinical_notes`).
+- [x] No UI or API changes in this sub-phase -- `demographics`/the new evidence tables aren't
+      exposed through any endpoint yet (Phase 16C); existing endpoints/UI are unaffected and
+      every pre-16A test still passes unchanged.
+
 ## Test Status
 
 Verified in both environments:
@@ -1399,8 +1501,41 @@ matching the pairing used since Phase 4 exactly; confirmed the corresponding `id
 audit_log rows exist; confirmed `GET /patient/patient-1/identity-mapping` returns the real
 mapping plus the full disclaimer text over HTTP, and a 404 for an unknown patient.
 
+**Phase 16A -- Clinician redesign, data foundation (2026-11-11)**, 34 new tests (17 in
+`test_emr_pipeline.py`: age/sex computation, resource_id/age annotation, no-birthDate
+guarantee; 7 in `test_governance.py`: `format_event_date()`; ~9 in `test_digital_twin.py`:
+`demographics` threading, `clinical_evidence.py`'s persist/retrieve/append-only/sort/by-id
+behavior; 1 new + 1 extended in `test_digital_twin_orchestrate.py`: end-to-end demographics +
+evidence persistence, and the real-data privacy sweep over the new tables):
+
+Local venv:
+```
+242 passed, 1 warning in 277.51s (0:04:37)
+```
+
+Docker (`docker compose build` then `docker compose run --rm app pytest -q`):
+```
+242 passed in 514.09s (0:08:34)
+```
+
+All 242 tests, across all thirteen test files, pass in both environments. Verified end-to-end
+in Docker across the established 3-scenario convention (schema-affecting change) -- see Phase
+16A completed notes above.
+
+Also verified end-to-end outside pytest: backfilled all 5 real patients to a new version=4
+twin; confirmed via direct query that `demographics` is populated for every patient and that
+5647 `clinical_events`/184 `clinical_notes` rows now exist, both inside the Docker image (baked
+in, scenario 1) and through the volume-mounted host database (scenario 2).
+
 ## Known Issues / Blockers
 
+- `demographics.current_age_years` (Phase 16A) is anchored to the patient's own most recent
+  recorded clinical event or note date, not to "today" -- there's no meaningful "today" for
+  this retrospective synthetic data, and the real `birthDate` it was derived from is never kept
+  around to recompute against a different reference point later. Confirmed acceptable by the
+  user for this historical synthetic demo. A real deployment over live, ongoing patient data
+  would anchor "current age" to the actual current date instead, which this project's current
+  implementation deliberately does not do.
 - The EMR, wearable, and genomics source datasets have **disjoint patient ID spaces** (Synthea
   `Patient.id` UUIDs / wearable "S1".."S5" / VCF sample columns "HG00096" etc.) -- there is no real
   correspondence between "patient 1" in one domain and "patient 1" in another. Every twin assembled
@@ -1523,6 +1658,33 @@ mapping plus the full disclaimer text over HTTP, and a 404 for an unknown patien
 
 ## Next Steps
 
+- **In progress: Phase 16 (clinician-facing redesign + per-patient Ask).** 16A (data
+  foundation) is complete -- see its own completed notes and Test Status above. Remaining,
+  per the approved plan, one sub-phase at a time with a result shown before the next starts:
+  - **16B -- patient Q&A backend:** `src/patient_qa/` (`tools.py`: read-only lookups closed
+    over one patient_id, so Claude cannot query another patient regardless of what it asks
+    for; `reasoning.py`: a Claude tool-use loop, then the same hallucination-whitelist pattern
+    Phase 5 uses, generalized to multi-turn -- every citation in the final answer must match a
+    record actually surfaced by a tool call in that conversation, or the code rejects it and
+    falls back to "I couldn't find that in this patient's records."). New
+    `POST /patient/{id}/ask`, gated behind an `ENABLE_PATIENT_QA` env flag (default on for the
+    local demo) with a simple per-minute rate limit, since there's still no authentication.
+    Document in this file that only de-identified evidence is ever sent to the Claude API for
+    this feature, and that real patient data would need an appropriate agreement with the
+    provider and real authentication first. Audit-log that a question was asked and which
+    model answered it -- never the question text itself.
+  - **16C -- new read endpoints:** `GET /patient/{id}/summary` (plain-language card: conditions
+    with age-at-onset, current medications, one-line wearable/genetics summaries, "no notable
+    findings" wording for a genetics domain with no signal, never a blank box) and
+    `GET /patient/{id}/timeline`.
+  - **16D -- UI redesign:** tabs become `Summary | Ask | Timeline | AI insights (research
+    only) | Advanced`. Hypotheses moves into AI insights with a research-only label; Audit
+    Log, Search, the Simulated Gaps Demo, and pipeline-version/embedding technical detail move
+    into Advanced; missing-data and identity-mapping disclaimers shrink into a short note plus
+    a collapsed "About this data" section (the identity-mapping *mechanism* from Phase 15 is
+    unchanged, only how prominently its disclaimer is displayed).
+  - **16E -- final verification:** full suite green, Docker 3-scenario check, PROGRESS.md +
+    README updates, commit.
 - Swap the hand-crafted `data/raw/genomics/5patients_test.vcf.gz` for a real 1000 Genomes subset
   once a working source is found, so pathway enrichment produces non-trivial scores -- if the
   replacement covers more than chr21, `data/raw/genomics_snpeff_db/GRCh37.75/` needs the matching

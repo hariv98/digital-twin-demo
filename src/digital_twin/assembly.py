@@ -43,6 +43,7 @@ def assemble_and_store_twin(
     emr_missing_data: dict | None = None,
     genomic_missing_data: dict | None = None,
     wearable_missing_data: dict | None = None,
+    demographics: dict | None = None,
 ) -> DigitalTwin:
     """Writes a new versioned digital twin row for `patient_id`. Never overwrites or deletes
     a previous version for that patient -- `version` is always one more than that patient's
@@ -67,10 +68,15 @@ def assemble_and_store_twin(
     src/{emr,genomics,wearable}_pipeline/missing_data.py) -- optional, separate columns from
     `*_summary`, never read by the fusion layer's prompt-building (formatting.py only ever
     reads `*_summary`): a flag about this twin's own data completeness, not clinical evidence.
+
+    `demographics` is the optional `{"sex", "current_age_years"}` summary computed by
+    src/emr_pipeline/demographics_summary.py -- never a date of birth, and never derived from
+    one by anything that reads it back later (see that module's docstring).
     """
     twin = DigitalTwin(
         patient_id=patient_id,
         version=_next_version(db, patient_id),
+        demographics=demographics,
         emr_pipeline_version=emr_pipeline_version,
         emr_embedding=_as_list(emr_embedding),
         emr_summary=emr_summary,

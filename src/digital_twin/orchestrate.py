@@ -18,6 +18,7 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from src.digital_twin.assembly import assemble_and_store_twin
+from src.digital_twin.clinical_evidence import persist_clinical_events
 from src.digital_twin.models import DigitalTwin
 from src.emr_pipeline import PIPELINE_VERSION as EMR_PIPELINE_VERSION
 from src.emr_pipeline import run_emr_pipeline_for_patient
@@ -88,9 +89,10 @@ def orchestrate_twin_for_patient(
         genomic_profiles = run_genomics_pipeline(genomics_raw_dir, pipeline_version=genomics_pipeline_version)
     genomic_profile = _find_profile(genomic_profiles, genomic_sample_id, "genomic")
 
-    return assemble_and_store_twin(
+    twin = assemble_and_store_twin(
         db,
         patient_id=patient_id,
+        demographics=emr_result["demographics_summary"],
         emr_embedding=emr_result["clinical_state_vector"],
         emr_pipeline_version=emr_result["pipeline_version"],
         emr_summary=emr_result["clinical_summary"],
@@ -107,6 +109,17 @@ def orchestrate_twin_for_patient(
         wearable_source_id=wearable_subject_id,
         wearable_missing_data=wearable_profile.missing_data,
     )
+
+    persist_clinical_events(
+        db,
+        patient_id=patient_id,
+        twin_version=twin.version,
+        pipeline_version=emr_result["pipeline_version"],
+        timeline=emr_result["timeline"],
+        notes=emr_result["notes"],
+    )
+
+    return twin
 
 
 def orchestrate_twins_for_cohort(

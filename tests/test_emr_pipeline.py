@@ -6,6 +6,7 @@ from src.emr_pipeline.deidentify import (
     PHI_EXTENSION_URLS,
     known_identifier_strings,
 )
+from src.emr_pipeline.demographics_summary import age_in_years, extract_sex
 from src.emr_pipeline.embedding import EMBEDDING_DIM
 from src.emr_pipeline.fhir_loader import discover_patient_bundles, load_patient_bundle
 from src.emr_pipeline.missing_data import detect_missing_emr_data
@@ -167,3 +168,91 @@ def test_run_emr_pipeline_for_patient_includes_missing_data(pipeline_results):
     for result in pipeline_results:
         assert set(result["missing_data"].keys()) == {"missing", "flagged", "imputed"}
         assert result["missing_data"]["imputed"] is False
+
+
+# ---------------------------------------------------------------------------
+# demographics_summary.py -- age in years and sex, computed once from a raw birthDate that
+# never gets persisted anywhere itself (see that module's own docstring).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "birth_date,as_of,expected_age",
+    [
+        ("1990-06-15", "2020-06-15", 30),  # exact birthday
+        ("1990-06-15", "2020-06-14", 29),  # the day before their birthday this year
+        ("1990-06-15", "2020-06-16", 30),  # the day after
+        ("1990-06-15", "1990-06-15", 0),  # born on the reference date itself
+        ("1990", "2020-06-15", 30),  # partial birthDate (year only, FHIR allows this)
+        ("1990-06-15", "2020-06-15T08:23:13-04:00", 30),  # full datetime reference
+        (None, "2020-06-15", None),  # no birthDate at all
+        ("1990-06-15", None, None),  # no reference date at all
+        ("not-a-date", "2020-06-15", None),  # malformed birthDate
+        ("1990-06-15", "1980-01-01", None),  # reference date before birth -- nonsensical, not negative
+    ],
+)
+def test_age_in_years(birth_date, as_of, expected_age):
+    assert age_in_years(birth_date, as_of) == expected_age
+
+
+def test_extract_sex_prefers_birthsex_extension_over_gender():
+    demographics = {
+        "gender": "female",
+        "extension": [
+            {"url": "http://hl7.org/fhir/us/core/StructureDefinition/us-core-birthsex", "valueCode": "F"}
+        ],
+    }
+    assert extract_sex(demographics) == "F"
+
+
+def test_extract_sex_falls_back_to_gender_when_no_birthsex_extension():
+    assert extract_sex({"gender": "male", "extension": []}) == "male"
+    assert extract_sex({"gender": "male"}) == "male"
+
+
+def test_extract_sex_returns_none_when_neither_is_present():
+    assert extract_sex({}) is None
+
+
+# ---------------------------------------------------------------------------
+# pipeline.py -- age/resource_id annotation and the demographics_summary that replaces needing
+# a persisted birthDate anywhere downstream
+# ---------------------------------------------------------------------------
+
+
+def test_run_emr_pipeline_for_patient_never_returns_a_birth_date(pipeline_results):
+    """The actual privacy guarantee this phase is built on: birthDate is read once, used only
+    for age math inside the pipeline function, and never appears in anything it returns."""
+    for result in pipeline_results:
+        assert "birthDate" not in result["demographics"]
+
+
+def test_run_emr_pipeline_for_patient_includes_demographics_summary(pipeline_results):
+    for result in pipeline_results:
+        summary = result["demographics_summary"]
+        assert set(summary.keys()) == {"sex", "current_age_years"}
+        assert summary["sex"] is not None  # every Synthea Patient resource has a gender
+        assert isinstance(summary["current_age_years"], int)
+        assert 0 <= summary["current_age_years"] <= 120
+
+
+def test_run_emr_pipeline_for_patient_annotates_event_ages_and_resource_ids(pipeline_results):
+    for result in pipeline_results:
+        dated_structured_events = [e for e in result["timeline"] if e.source == "structured" and e.date]
+        assert dated_structured_events  # sanity: every real patient has at least one
+        for event in dated_structured_events:
+            assert event.age_at_event_years is not None
+            assert 0 <= event.age_at_event_years <= 120
+            assert event.resource_id  # every structured FHIR resource has an .id
+
+
+def test_run_emr_pipeline_for_patient_annotates_note_ages_and_resource_ids(pipeline_results):
+    for result in pipeline_results:
+        dated_notes = [n for n in result["notes"] if n.date]
+        assert dated_notes  # sanity: every real patient has at least one dated note
+        for note in dated_notes:
+            assert note.age_at_note_years is not None
+            assert 0 <= note.age_at_note_years <= 120
+        # At least one note per patient came straight from a FHIR DocumentReference (not the
+        # C-CDA merge, which has no resource_id to carry forward) and so has a resource_id.
+        assert any(n.resource_id for n in result["notes"])

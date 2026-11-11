@@ -30,7 +30,8 @@ from src.governance.models import AuditLogEntry
 from src.governance.phi_check import check_demographics_for_phi, check_notes_for_phi, check_patient_record_for_phi
 from src.governance.redact import redact_source_file
 from src.governance.retrieval import get_audit_log_entries, get_audit_log_entries_for_stage
-from src.governance.time_display import relative_time, to_utc_aware
+from src.governance import time_display
+from src.governance.time_display import format_event_date, relative_time, to_utc_aware
 from src.wearable_pipeline.pipeline import run_wearable_pipeline
 
 
@@ -486,3 +487,50 @@ def test_demo_convention_disclaimer_is_prominent_and_explicit():
     assert "independent public datasets" in disclaimer
     assert "not" in disclaimer and "same real person" in disclaimer
     assert "not real linked patient data" in disclaimer
+
+
+# ---------------------------------------------------------------------------
+# format_event_date() -- DISPLAY_DATES-driven clinical event date display: "age N (about M
+# years ago)" by default, a real calendar date only when explicitly opted into.
+# ---------------------------------------------------------------------------
+
+
+def test_format_event_date_relative_mode_with_age_and_date(monkeypatch):
+    monkeypatch.setattr(time_display, "DISPLAY_DATES", "relative")
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    assert format_event_date("2018-01-01T00:00:00+00:00", age_at_event_years=34, now=now) == (
+        "age 34 (8 years ago)"
+    )
+
+
+def test_format_event_date_relative_mode_with_age_but_no_parseable_date(monkeypatch):
+    monkeypatch.setattr(time_display, "DISPLAY_DATES", "relative")
+    assert format_event_date(None, age_at_event_years=34) == "age 34"
+    assert format_event_date("not-a-date", age_at_event_years=34) == "age 34"
+
+
+def test_format_event_date_relative_mode_with_date_but_no_age(monkeypatch):
+    monkeypatch.setattr(time_display, "DISPLAY_DATES", "relative")
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    assert format_event_date("2018-01-01T00:00:00+00:00", age_at_event_years=None, now=now) == "8 years ago"
+
+
+def test_format_event_date_relative_mode_with_neither_returns_date_unknown(monkeypatch):
+    monkeypatch.setattr(time_display, "DISPLAY_DATES", "relative")
+    assert format_event_date(None, age_at_event_years=None) == "date unknown"
+    assert format_event_date("not-a-date", age_at_event_years=None) == "date unknown"
+
+
+def test_format_event_date_absolute_mode_shows_the_real_calendar_date(monkeypatch):
+    monkeypatch.setattr(time_display, "DISPLAY_DATES", "absolute")
+    assert format_event_date("2018-03-04T08:23:13-04:00", age_at_event_years=34) == "2018-03-04"
+
+
+def test_format_event_date_absolute_mode_with_unparseable_date_is_still_unknown(monkeypatch):
+    monkeypatch.setattr(time_display, "DISPLAY_DATES", "absolute")
+    assert format_event_date(None, age_at_event_years=34) == "date unknown"
+    assert format_event_date("not-a-date", age_at_event_years=34) == "date unknown"
+
+
+def test_display_dates_defaults_to_relative():
+    assert time_display.DISPLAY_DATES == "relative"

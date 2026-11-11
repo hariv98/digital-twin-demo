@@ -5,7 +5,15 @@ from sqlalchemy.orm import sessionmaker
 
 from src.db.base import Base
 from src.digital_twin.assembly import assemble_and_store_twin
+from src.digital_twin.clinical_evidence import (
+    get_clinical_event_by_id,
+    get_clinical_events,
+    get_clinical_note_by_id,
+    get_clinical_notes,
+    persist_clinical_events,
+)
 from src.digital_twin.retrieval import get_twin, get_twin_domain, search_twins
+from src.emr_pipeline.models import ClinicalEvent, ClinicalNote
 
 
 @pytest.fixture
@@ -337,3 +345,150 @@ def test_search_twins_rejects_contains_against_a_numeric_field(db):
     _twin_v1(db)
     with pytest.raises(ValueError, match="numeric field"):
         search_twins(db, "wearable", "mean_activation_score", contains="0.4")
+
+
+# ---------------------------------------------------------------------------
+# demographics -- threaded through assemble_and_store_twin(), never a date of birth
+# ---------------------------------------------------------------------------
+
+
+def test_assemble_and_store_twin_persists_demographics(db):
+    demographics = {"sex": "F", "current_age_years": 42}
+    twin = assemble_and_store_twin(
+        db,
+        patient_id=PATIENT_ID,
+        demographics=demographics,
+        emr_embedding=np.array([1.0]),
+        emr_pipeline_version="emr-v0.1.0",
+        emr_summary=EMR_SUMMARY_V1,
+        genomic_embedding=np.array([1.0]),
+        genomic_pipeline_version="genomics-v0.1.0",
+        genomic_summary=GENOMIC_SUMMARY_V1,
+        wearable_embedding=np.array([1.0]),
+        wearable_pipeline_version="wearable-v0.1.0",
+        wearable_summary=WEARABLE_SUMMARY_V1,
+    )
+
+    assert twin.demographics == demographics
+    assert get_twin(db, PATIENT_ID).demographics == demographics
+
+
+def test_twin_demographics_defaults_to_none_when_not_passed(db):
+    twin = _twin_v1(db)
+    assert twin.demographics is None
+
+
+# ---------------------------------------------------------------------------
+# clinical_evidence.py -- persisted EMR timeline/note evidence, append-only per twin version
+# ---------------------------------------------------------------------------
+
+
+def _event(event_type="diagnosis", text="Fibromyalgia", date="2018-01-01", age=34, resource_id="res-1") -> ClinicalEvent:
+    return ClinicalEvent(
+        patient_id=PATIENT_ID, pipeline_version="emr-v0.1.0", event_type=event_type, text=text,
+        source="structured", date=date, age_at_event_years=age, resource_id=resource_id,
+    )
+
+
+def _note(date="2018-01-01", age=34, resource_id="note-1", text="de-identified excerpt text") -> ClinicalNote:
+    return ClinicalNote(
+        patient_id=PATIENT_ID, pipeline_version="emr-v0.1.0", date=date, text=text,
+        resource_id=resource_id, age_at_note_years=age,
+    )
+
+
+def test_persist_and_get_clinical_events_round_trips_every_field(db):
+    event = _event()
+    persist_clinical_events(db, PATIENT_ID, twin_version=1, pipeline_version="emr-v0.1.0", timeline=[event], notes=[])
+
+    rows = get_clinical_events(db, PATIENT_ID, version=1)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.patient_id == PATIENT_ID
+    assert row.twin_version == 1
+    assert row.event_type == "diagnosis"
+    assert row.text == "Fibromyalgia"
+    assert row.source == "structured"
+    assert row.event_date == "2018-01-01"
+    assert row.age_at_event_years == 34
+    assert row.resource_id == "res-1"
+
+
+def test_persist_and_get_clinical_notes_round_trips_every_field(db):
+    note = _note()
+    persist_clinical_events(db, PATIENT_ID, twin_version=1, pipeline_version="emr-v0.1.0", timeline=[], notes=[note])
+
+    rows = get_clinical_notes(db, PATIENT_ID, version=1)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.patient_id == PATIENT_ID
+    assert row.twin_version == 1
+    assert row.note_date == "2018-01-01"
+    assert row.age_at_note_years == 34
+    assert row.resource_id == "note-1"
+    assert row.excerpt == "de-identified excerpt text"
+
+
+def test_clinical_events_are_append_only_across_twin_versions(db):
+    persist_clinical_events(
+        db, PATIENT_ID, twin_version=1, pipeline_version="emr-v0.1.0",
+        timeline=[_event(text="old diagnosis")], notes=[],
+    )
+    persist_clinical_events(
+        db, PATIENT_ID, twin_version=2, pipeline_version="emr-v0.2.0",
+        timeline=[_event(text="new diagnosis")], notes=[],
+    )
+
+    v1_rows = get_clinical_events(db, PATIENT_ID, version=1)
+    v2_rows = get_clinical_events(db, PATIENT_ID, version=2)
+    assert [r.text for r in v1_rows] == ["old diagnosis"]
+    assert [r.text for r in v2_rows] == ["new diagnosis"]
+
+
+def test_get_clinical_events_default_version_is_the_latest_twin_version(db):
+    """get_clinical_events()/get_clinical_notes() default to the patient's *current* twin
+    version (DigitalTwin.version), not just "the highest twin_version with any rows" -- so a
+    twin version assembled before this feature existed (no EMR evidence rows at all) doesn't
+    accidentally fall back to stale older evidence."""
+    _twin_v1(db)  # DigitalTwin version=1
+    persist_clinical_events(
+        db, PATIENT_ID, twin_version=1, pipeline_version="emr-v0.1.0",
+        timeline=[_event(text="v1 diagnosis")], notes=[_note()],
+    )
+
+    assert [r.text for r in get_clinical_events(db, PATIENT_ID)] == ["v1 diagnosis"]
+    assert len(get_clinical_notes(db, PATIENT_ID)) == 1
+
+
+def test_get_clinical_events_and_notes_return_empty_list_for_unknown_patient(db):
+    assert get_clinical_events(db, "no-such-patient") == []
+    assert get_clinical_notes(db, "no-such-patient") == []
+
+
+def test_get_clinical_events_sorts_chronologically_with_undated_last(db):
+    persist_clinical_events(
+        db, PATIENT_ID, twin_version=1, pipeline_version="emr-v0.1.0",
+        timeline=[
+            _event(text="later", date="2020-01-01"),
+            _event(text="undated", date=None, age=None),
+            _event(text="earlier", date="2010-01-01"),
+        ],
+        notes=[],
+    )
+
+    rows = get_clinical_events(db, PATIENT_ID, version=1)
+    assert [r.text for r in rows] == ["earlier", "later", "undated"]
+
+
+def test_get_clinical_event_by_id_and_note_by_id(db):
+    persist_clinical_events(
+        db, PATIENT_ID, twin_version=1, pipeline_version="emr-v0.1.0",
+        timeline=[_event()], notes=[_note()],
+    )
+    event_row = get_clinical_events(db, PATIENT_ID, version=1)[0]
+    note_row = get_clinical_notes(db, PATIENT_ID, version=1)[0]
+
+    assert get_clinical_event_by_id(db, event_row.id).text == "Fibromyalgia"
+    assert get_clinical_note_by_id(db, note_row.id).excerpt == "de-identified excerpt text"
+    assert get_clinical_event_by_id(db, 999999) is None
+    assert get_clinical_note_by_id(db, 999999) is None

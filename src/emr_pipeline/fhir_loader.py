@@ -68,6 +68,7 @@ def _condition_to_event(resource: dict, patient_id: str, pipeline_version: str) 
         date=date,
         code=code,
         code_system=system,
+        resource_id=resource.get("id"),
     )
 
 
@@ -84,6 +85,7 @@ def _medication_request_to_event(resource: dict, patient_id: str, pipeline_versi
         date=resource.get("authoredOn"),
         code=code,
         code_system=system,
+        resource_id=resource.get("id"),
     )
 
 
@@ -108,6 +110,7 @@ def _observation_to_event(resource: dict, patient_id: str, pipeline_version: str
         date=date,
         code=code,
         code_system=system,
+        resource_id=resource.get("id"),
     )
 
 
@@ -126,6 +129,7 @@ def _document_reference_to_note(resource: dict, patient_id: str, pipeline_versio
             pipeline_version=pipeline_version,
             date=resource.get("date"),
             text=text,
+            resource_id=resource.get("id"),
         )
     return None
 

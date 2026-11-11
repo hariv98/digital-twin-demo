@@ -17,7 +17,16 @@ value itself saying so. Serializing that naive value directly would make every t
 API returns ambiguous about timezone, even though the underlying data never was.
 """
 
+import os
 from datetime import datetime, timezone
+
+# Controls how clinical event dates (not the audit/traceability timestamps relative_time()
+# already handles above) are shown to a person-facing viewer: "relative" (default) shows
+# "age N (about M years ago)", never a real calendar date; "absolute" opts into showing the
+# real date too -- acceptable only because every date in this demo is Synthea-synthetic, not a
+# real person's real history. Read once at import time via an env var, the same convention as
+# DATABASE_URL/API_BASE_URL elsewhere in this project.
+DISPLAY_DATES = os.environ.get("DISPLAY_DATES", "relative")
 
 _MINUTE = 60
 _HOUR = 60 * _MINUTE
@@ -67,3 +76,41 @@ def relative_time(dt: datetime, now: datetime | None = None) -> str:
 
     unit_text = unit if value == 1 else f"{unit}s"
     return f"in {value} {unit_text}" if future else f"{value} {unit_text} ago"
+
+
+def _parse_event_date(value: str) -> datetime | None:
+    """Clinical event dates arrive as FHIR date/dateTime strings -- a bare "YYYY-MM-DD" or a
+    full ISO 8601 datetime with an offset (e.g. "1994-06-26T08:23:13.791-04:00"). Python's
+    datetime.fromisoformat() (3.11+) parses both forms directly. Returns None rather than
+    raising for anything that doesn't parse, so a display helper degrades to "date unknown"
+    instead of crashing on a malformed or missing value."""
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def format_event_date(event_date: str | None, age_at_event_years: int | None = None, now: datetime | None = None) -> str:
+    """Formats a clinical event's date for a person-facing view, honoring `DISPLAY_DATES`:
+
+    - "relative" (default): "age N (about M years ago)" -- never a real calendar date. Falls
+      back to just "age N" if the date itself doesn't parse but an age is already known, or
+      just the relative phrase if no age is available.
+    - "absolute": the real calendar date (e.g. "2015-03-04") -- opt-in only, since every date
+      in this project is Synthea-synthetic, never a real person's real history.
+
+    "date unknown" if `event_date` is missing or unparseable and no age is available either.
+    """
+    parsed = _parse_event_date(event_date) if event_date else None
+
+    if DISPLAY_DATES == "absolute":
+        if parsed is not None:
+            return parsed.date().isoformat()
+        return "date unknown"
+
+    relative = relative_time(parsed, now=now) if parsed is not None else None
+    if age_at_event_years is not None and relative is not None:
+        return f"age {age_at_event_years} ({relative})"
+    if age_at_event_years is not None:
+        return f"age {age_at_event_years}"
+    return relative or "date unknown"

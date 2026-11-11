@@ -117,6 +117,7 @@ def extract_events_from_notes(
                         source="note",
                         date=note.date,
                         context_embedding=sentence_embedding,
+                        resource_id=note.resource_id,
                     )
                 )
 

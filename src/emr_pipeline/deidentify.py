@@ -112,6 +112,7 @@ def deidentify_patient_record(record: PatientRecord, patient_id: str, pipeline_v
             pipeline_version=pipeline_version,
             date=note.date,
             text=scrub_note_text(note.text, deny_terms),
+            resource_id=note.resource_id,
         )
         for note in record.notes
     ]
