@@ -196,3 +196,44 @@ class SimulatedGapDemoResponse(BaseModel):
     label: str
     generated_at: str
     domains: dict
+
+
+class AskRequest(BaseModel):
+    """POST /patient/{id}/ask -- the clinician's question about this one patient."""
+
+    question: str
+
+
+class AskSourceResponse(BaseModel):
+    """One evidence record a cited answer points at (src.patient_qa.tools.PatientToolkit's
+    output, reshaped for display). `date`/`date_display` mirror this project's existing
+    timestamp-pairing convention: the exact underlying date (never shown by default -- see
+    DISPLAY_DATES) alongside the display string a person-facing view should actually render.
+    Fields not meaningful for this record's domain/type are null rather than omitted, so every
+    source in a response has the same shape."""
+
+    evidence_id: str
+    domain: str
+    record_type: str | None
+    text: str | None
+    date: str | None
+    date_display: str | None
+    age_at_event_years: int | None
+    resource_id: str | None
+    summary: dict | None
+    missing_data: dict | None
+
+
+class AskResponse(BaseModel):
+    """POST /patient/{id}/ask -- `found=False` always pairs with the exact fixed
+    "I couldn't find that in this patient's records." wording (src.patient_qa.reasoning.
+    CANNOT_FIND_MESSAGE), regardless of anything Claude may have drafted internally; `sources`
+    is always empty in that case too. When `found=True`, every claim in `answer` is backed by
+    at least one entry in `sources` -- src.patient_qa.reasoning's citation whitelist check
+    guarantees this before the response is ever built, not this schema."""
+
+    patient_id: str
+    question: str
+    found: bool
+    answer: str
+    sources: list[AskSourceResponse]

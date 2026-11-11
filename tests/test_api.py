@@ -1,5 +1,8 @@
 import json
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import anthropic
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -11,12 +14,16 @@ from api.main import app
 from src.db.base import Base
 from src.db.session import get_db
 from src.digital_twin.assembly import assemble_and_store_twin
+from src.digital_twin.clinical_evidence import persist_clinical_events
 from src.emr_pipeline.deidentify import known_identifier_strings
 from src.emr_pipeline.fhir_loader import discover_patient_bundles, load_patient_bundle
+from src.emr_pipeline.models import ClinicalEvent
 from src.fusion_layer.formatting import embedding_id
 from src.fusion_layer.reasoning import store_hypothesis
 from src.governance.audit import log_audit_event
 from src.governance.identity_mapping import DEMO_CONVENTION_DISCLAIMER, record_identity_mapping
+from src.patient_qa.rate_limit import patient_qa_rate_limiter
+from src.patient_qa.reasoning import CANNOT_FIND_MESSAGE
 
 EMR_EMBEDDING = [1.0, 2.0, 3.0]
 GENOMIC_EMBEDDING = [4.0, 5.0]
@@ -98,6 +105,46 @@ def seeded_twin(db_session):
         wearable_source_id=WEARABLE_SOURCE_ID,
         wearable_missing_data=WEARABLE_MISSING_DATA,
     )
+
+
+@pytest.fixture
+def mock_qa_client(monkeypatch):
+    """Monkeypatches api.main's get_qa_client() -- a plain module-level function, deliberately
+    not a FastAPI Depends(...) parameter (see that function's own docstring for why) -- with a
+    MagicMock Claude client whose messages.create() each test configures via side_effect. No
+    real ANTHROPIC_API_KEY needed. Also resets the shared per-minute rate limiter before and
+    after, so an earlier or later test's own /ask calls never leak into this one's
+    expectations."""
+    client = MagicMock(spec=anthropic.Anthropic)
+    patient_qa_rate_limiter.reset()
+    monkeypatch.setattr(api_main, "get_qa_client", lambda: client)
+    yield client
+    patient_qa_rate_limiter.reset()
+
+
+def _tool_use(name, input_, id_="t1"):
+    return SimpleNamespace(type="tool_use", name=name, input=input_, id=id_)
+
+
+@pytest.fixture
+def seeded_twin_with_events(db_session, seeded_twin):
+    """seeded_twin plus persisted clinical_events -- what PatientToolkit.get_conditions()/
+    get_medications() actually read from for the /ask tests below."""
+    persist_clinical_events(
+        db_session,
+        patient_id="patient-test",
+        twin_version=seeded_twin.version,
+        pipeline_version="emr-v0.1.0",
+        timeline=[
+            ClinicalEvent(
+                patient_id="patient-test", pipeline_version="emr-v0.1.0", event_type="diagnosis",
+                text="Fibromyalgia", source="structured", date="2018-01-01", age_at_event_years=34,
+                resource_id="cond-1",
+            ),
+        ],
+        notes=[],
+    )
+    return seeded_twin
 
 
 @pytest.fixture
@@ -555,6 +602,178 @@ def test_search_endpoint_returns_400_when_no_operator_given(client, seeded_twin)
 
 
 # ---------------------------------------------------------------------------
+# POST /patient/{id}/ask -- the one endpoint that calls Claude live, on request
+# ---------------------------------------------------------------------------
+
+
+def test_ask_endpoint_returns_grounded_answer_with_sources(client, seeded_twin_with_events, mock_qa_client):
+    mock_qa_client.messages.create.side_effect = [
+        SimpleNamespace(content=[_tool_use("get_conditions", {})]),
+        SimpleNamespace(
+            content=[
+                _tool_use(
+                    "answer_question",
+                    {"found": True, "answer": "The patient has Fibromyalgia.", "citations": ["clinical_event:1"]},
+                )
+            ]
+        ),
+    ]
+
+    response = client.post("/patient/patient-test/ask", json={"question": "What conditions does this patient have?"})
+    assert response.status_code == 200
+
+    data = response.json()
+    assert data["patient_id"] == "patient-test"
+    assert data["question"] == "What conditions does this patient have?"
+    assert data["found"] is True
+    assert data["answer"] == "The patient has Fibromyalgia."
+    assert len(data["sources"]) == 1
+    source = data["sources"][0]
+    assert source["evidence_id"] == "clinical_event:1"
+    assert source["domain"] == "emr"
+    assert source["text"] == "Fibromyalgia"
+    assert source["date_display"]  # a relative/age display string, not just the raw date
+
+
+def test_ask_endpoint_returns_the_fixed_message_when_not_found(client, seeded_twin_with_events, mock_qa_client):
+    mock_qa_client.messages.create.side_effect = [
+        SimpleNamespace(content=[_tool_use("answer_question", {"found": False, "answer": "", "citations": []})])
+    ]
+
+    response = client.post("/patient/patient-test/ask", json={"question": "Does this patient have a dragon tattoo?"})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["found"] is False
+    assert data["answer"] == CANNOT_FIND_MESSAGE
+    assert data["sources"] == []
+
+
+def test_ask_endpoint_falls_back_gracefully_on_a_fabricated_citation_not_a_500(
+    client, seeded_twin_with_events, mock_qa_client
+):
+    """The endpoint must never surface a raw exception to the caller for this -- the citation
+    whitelist rejection is caught internally (src.patient_qa.reasoning.
+    answer_patient_question_and_log) and turned into the same safe fallback response."""
+    mock_qa_client.messages.create.side_effect = [
+        SimpleNamespace(content=[_tool_use("get_conditions", {})]),
+        SimpleNamespace(
+            content=[_tool_use("answer_question", {"found": True, "answer": "Fabricated", "citations": ["nope:1"]})]
+        ),
+    ]
+
+    response = client.post("/patient/patient-test/ask", json={"question": "What conditions does this patient have?"})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["found"] is False
+    assert data["answer"] == CANNOT_FIND_MESSAGE
+    assert data["sources"] == []
+
+
+def test_ask_endpoint_returns_404_for_unknown_patient(client, mock_qa_client):
+    response = client.post("/patient/no-such-patient/ask", json={"question": "What conditions does this patient have?"})
+    assert response.status_code == 404
+
+
+def test_ask_endpoint_returns_403_when_disabled(client, seeded_twin_with_events, mock_qa_client, monkeypatch):
+    monkeypatch.setattr(api_main, "ENABLE_PATIENT_QA", False)
+    response = client.post("/patient/patient-test/ask", json={"question": "What conditions does this patient have?"})
+    assert response.status_code == 403
+
+
+def test_ask_endpoint_returns_403_when_disabled_even_with_no_api_key_configured(
+    client, seeded_twin_with_events, monkeypatch
+):
+    """Regression test for a real bug found running this in Docker: constructing a real
+    Anthropic client used to happen eagerly, as a FastAPI Depends(...) parameter, before the
+    route body's own ENABLE_PATIENT_QA check ever ran -- so a container with no
+    ANTHROPIC_API_KEY at all turned every disabled/unknown-patient/rate-limited request into an
+    unconditional 500 instead of the intended 403/404/429. Deliberately does NOT use
+    mock_qa_client here -- the whole point is confirming the 403 fires even when the real
+    get_qa_client() would fail."""
+    monkeypatch.setattr(api_main, "ENABLE_PATIENT_QA", False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    response = client.post("/patient/patient-test/ask", json={"question": "What conditions does this patient have?"})
+    assert response.status_code == 403
+
+
+def test_ask_endpoint_returns_503_when_feature_enabled_but_no_api_key_configured(
+    client, seeded_twin_with_events, monkeypatch
+):
+    def _raise_no_api_key():
+        raise RuntimeError("ANTHROPIC_API_KEY is not set.")
+
+    monkeypatch.setattr(api_main, "get_qa_client", _raise_no_api_key)
+    response = client.post("/patient/patient-test/ask", json={"question": "What conditions does this patient have?"})
+    assert response.status_code == 503
+
+
+def test_ask_endpoint_returns_429_when_rate_limit_exceeded(client, seeded_twin_with_events, mock_qa_client):
+    mock_qa_client.messages.create.side_effect = lambda *a, **k: SimpleNamespace(
+        content=[_tool_use("answer_question", {"found": False, "answer": "", "citations": []})]
+    )
+    original_limit = patient_qa_rate_limiter.limit_per_minute
+    patient_qa_rate_limiter.limit_per_minute = 1
+    patient_qa_rate_limiter.reset()
+    try:
+        first = client.post("/patient/patient-test/ask", json={"question": "q1"})
+        second = client.post("/patient/patient-test/ask", json={"question": "q2"})
+    finally:
+        patient_qa_rate_limiter.limit_per_minute = original_limit
+        patient_qa_rate_limiter.reset()
+
+    assert first.status_code == 200
+    assert second.status_code == 429
+
+
+def test_ask_endpoint_never_returns_another_patients_evidence(client, db_session, mock_qa_client):
+    """Two patients seeded in the same database; asking about patient-A must never surface
+    patient-B's clinical_events, even though both exist in the same table."""
+    assemble_and_store_twin(
+        db_session, patient_id="patient-A", emr_embedding=[1.0], emr_pipeline_version="emr-v0.1.0",
+        emr_summary={"diagnoses": ["Fibromyalgia"], "medications": [], "symptoms": []},
+        genomic_embedding=[1.0], genomic_pipeline_version="genomics-v0.1.0", genomic_summary=GENOMIC_SUMMARY,
+        wearable_embedding=[1.0], wearable_pipeline_version="wearable-v0.1.0", wearable_summary=WEARABLE_SUMMARY,
+    )
+    persist_clinical_events(
+        db_session, patient_id="patient-A", twin_version=1, pipeline_version="emr-v0.1.0",
+        timeline=[ClinicalEvent(patient_id="patient-A", pipeline_version="emr-v0.1.0", event_type="diagnosis",
+                                 text="Fibromyalgia", source="structured", date="2018-01-01", resource_id="c1")],
+        notes=[],
+    )
+    assemble_and_store_twin(
+        db_session, patient_id="patient-B", emr_embedding=[1.0], emr_pipeline_version="emr-v0.1.0",
+        emr_summary={"diagnoses": ["Essential hypertension"], "medications": [], "symptoms": []},
+        genomic_embedding=[1.0], genomic_pipeline_version="genomics-v0.1.0", genomic_summary=GENOMIC_SUMMARY,
+        wearable_embedding=[1.0], wearable_pipeline_version="wearable-v0.1.0", wearable_summary=WEARABLE_SUMMARY,
+    )
+    persist_clinical_events(
+        db_session, patient_id="patient-B", twin_version=1, pipeline_version="emr-v0.1.0",
+        timeline=[ClinicalEvent(patient_id="patient-B", pipeline_version="emr-v0.1.0", event_type="diagnosis",
+                                 text="Essential hypertension", source="structured", date="2018-01-01", resource_id="c2")],
+        notes=[],
+    )
+
+    def answer_from_evidence(*args, **kwargs):
+        messages = kwargs["messages"]
+        if isinstance(messages[-1]["content"], str):
+            return SimpleNamespace(content=[_tool_use("get_conditions", {})])
+        evidence = json.loads(messages[-1]["content"][0]["content"])
+        return SimpleNamespace(
+            content=[_tool_use("answer_question", {
+                "found": True, "answer": evidence[0]["text"], "citations": [evidence[0]["evidence_id"]],
+            })]
+        )
+
+    mock_qa_client.messages.create.side_effect = answer_from_evidence
+    response = client.post("/patient/patient-A/ask", json={"question": "What conditions does this patient have?"})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["answer"] == "Fibromyalgia"
+    assert "Essential hypertension" not in response.text
+    assert "patient-B" not in response.text
+
+
+# ---------------------------------------------------------------------------
 # De-identification boundary: no raw Synthea identifier ever reaches an API response body.
 # Runs against the REAL data/processed/twin.db via a fresh TestClient with no
 # dependency_overrides -- the exact wiring any other HTTP client of the running API has -- not
@@ -618,6 +837,69 @@ def test_api_responses_never_leak_a_raw_patient_identifier_end_to_end():
             bodies.append((path, response.text))
 
     assert bodies  # sanity: actually checked something
+
+    for path, body in bodies:
+        lowered = body.lower()
+        for term in deny_terms:
+            assert term not in lowered, f"{path!r} response body contains a raw identifier: {term!r}"
+
+
+def test_ask_and_evidence_responses_never_leak_a_raw_patient_identifier_end_to_end(monkeypatch):
+    """Same deny-list convention and real database as the GET-only sweep above, extended to
+    POST /patient/{id}/ask and its evidence panel (per the user's explicit instruction) -- the
+    one endpoint that test deliberately skips, since it calls Claude. Here the Claude call is
+    mocked (no live API key needed, same convention as every other automated test in this
+    project) with a worst-case script: cite and echo back *every* piece of evidence a lookup
+    tool returns, so if any persisted clinical_events/clinical_notes row for a real patient
+    still carried a raw identifier, this would surface it in the answer text."""
+    deny_terms: set[str] = set()
+    source_ids: set[str] = set()
+    for bundle_path in discover_patient_bundles("data/raw/emr"):
+        raw = load_patient_bundle(bundle_path, "deny-term-scan", notes_dir="data/raw/emr_notes")
+        source_ids.add(raw.patient_id.lower())
+        deny_terms.update(term.lower() for term in known_identifier_strings(raw.demographics))
+    deny_terms -= source_ids
+
+    _LOOKUP_SEQUENCE = ["get_conditions", "get_medications", "get_notes"]
+
+    def echo_everything(*args, **kwargs):
+        messages = kwargs["messages"]
+        # Count how many lookup tool calls have already happened by counting prior tool_result
+        # messages -- picks the next lookup in _LOOKUP_SEQUENCE, then answers once all are done.
+        completed = sum(1 for m in messages if m["role"] == "user" and isinstance(m["content"], list))
+        if completed < len(_LOOKUP_SEQUENCE):
+            return SimpleNamespace(content=[_tool_use(_LOOKUP_SEQUENCE[completed], {}, id_=f"t{completed}")])
+
+        all_evidence = []
+        for message in messages:
+            if message["role"] == "user" and isinstance(message["content"], list):
+                all_evidence.extend(json.loads(message["content"][0]["content"]))
+
+        if not all_evidence:
+            return SimpleNamespace(
+                content=[_tool_use("answer_question", {"found": False, "answer": "", "citations": []})]
+            )
+        answer_text = " | ".join(e["text"] for e in all_evidence)
+        citations = [e["evidence_id"] for e in all_evidence]
+        return SimpleNamespace(
+            content=[_tool_use("answer_question", {"found": True, "answer": answer_text, "citations": citations})]
+        )
+
+    mock_client = MagicMock(spec=anthropic.Anthropic)
+    mock_client.messages.create.side_effect = echo_everything
+
+    real_client = TestClient(app)
+    monkeypatch.setattr(api_main, "get_qa_client", lambda: mock_client)
+    patient_ids = real_client.get("/patients").json()["patient_ids"]
+    assert patient_ids
+
+    bodies: list[tuple[str, str]] = []
+    for patient_id in patient_ids:
+        patient_qa_rate_limiter.reset()
+        response = real_client.post(f"/patient/{patient_id}/ask", json={"question": "What conditions does this patient have?"})
+        assert response.status_code == 200
+        bodies.append((f"/patient/{patient_id}/ask", response.text))
+    patient_qa_rate_limiter.reset()
 
     for path, body in bodies:
         lowered = body.lower()

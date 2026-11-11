@@ -1,18 +1,27 @@
 """FastAPI backend (architecture doc: read access to the digital twin store and the fusion
-layer's generated hypotheses). Retrospective, advisory-only -- these endpoints only ever read
-already-computed, already-stored data; nothing here runs a pipeline, calls the Claude API, or
-performs any reasoning/prediction on request.
+layer's generated hypotheses). Retrospective, advisory-only -- every endpoint except one only
+ever reads already-computed, already-stored data; nothing here runs a pipeline or performs
+cluster-level reasoning on request. The one deliberate exception is
+`POST /patient/{id}/ask` (src/patient_qa/) -- a live, per-patient question-answering call to
+Claude, gated behind `ENABLE_PATIENT_QA` and a per-minute rate limit specifically because
+there's still no authentication anywhere in this API (see that endpoint's own docstring and
+PROGRESS.md's Known Issues).
 """
 
 import json
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import anthropic
 from fastapi import Depends, FastAPI, HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from api.schemas import (
+    AskRequest,
+    AskResponse,
+    AskSourceResponse,
     AuditLogEntryResponse,
     AuditLogResponse,
     DomainEmbedding,
@@ -31,11 +40,16 @@ from src.db.migrate import run_migrations_to_head
 from src.db.session import engine, get_db
 from src.digital_twin.retrieval import DOMAINS, get_twin, get_twin_domain, list_patient_ids, search_twins
 from src.fusion_layer.formatting import embedding_id
+from src.fusion_layer.reasoning import get_anthropic_client
 from src.fusion_layer.retrieval import get_hypotheses_for_patient, get_hypothesis_sources
 from src.governance.identity_mapping import DEMO_CONVENTION_DISCLAIMER, get_current_identity_mapping
 from src.governance.redact import redact_source_file
 from src.governance.retrieval import PIPELINE_STAGE_BY_DOMAIN, get_audit_log_entries, get_audit_log_entries_for_stage
-from src.governance.time_display import relative_time
+from src.governance.time_display import format_event_date, relative_time
+from src.patient_qa.rate_limit import patient_qa_rate_limiter
+from src.patient_qa.reasoning import answer_patient_question_and_log
+
+ENABLE_PATIENT_QA = os.environ.get("ENABLE_PATIENT_QA", "true").lower() not in ("false", "0", "no")
 
 
 @asynccontextmanager
@@ -333,3 +347,77 @@ def get_simulated_gap_demo():
     with open(SIMULATED_GAP_DEMO_PATH) as f:
         payload = json.load(f)
     return SimulatedGapDemoResponse(**payload)
+
+
+def get_qa_client() -> anthropic.Anthropic:
+    """A separate, module-level function (not inlined in the route below) so tests can
+    monkeypatch it -- a mocked client never needs a real ANTHROPIC_API_KEY to exercise this
+    endpoint's logic. Deliberately NOT a FastAPI `Depends(...)` parameter: that would resolve
+    (and construct a real client) for every request before the route body's own
+    ENABLE_PATIENT_QA/twin-exists/rate-limit checks ever run -- found the hard way in Docker,
+    where a container with no ANTHROPIC_API_KEY at all turned every one of those checks into an
+    unconditional 500 instead of the intended 403/404/429, since building the client raised
+    before the function body got a chance to short-circuit first."""
+    return get_anthropic_client()
+
+
+def _format_source(source: dict) -> AskSourceResponse:
+    date = source.get("date")
+    age = source.get("age_at_event_years")
+    return AskSourceResponse(
+        evidence_id=source["evidence_id"],
+        domain=source["domain"],
+        record_type=source.get("record_type"),
+        text=source.get("text"),
+        date=date,
+        date_display=format_event_date(date, age) if date else None,
+        age_at_event_years=age,
+        resource_id=source.get("resource_id"),
+        summary=source.get("summary"),
+        missing_data=source.get("missing_data"),
+    )
+
+
+@app.post("/patient/{patient_id}/ask", response_model=AskResponse)
+def ask_about_patient(patient_id: str, body: AskRequest, db: Session = Depends(get_db)):
+    """Answers a clinician's question about exactly one patient, using only that patient's own
+    stored records (src/patient_qa/) -- the one endpoint in this API that calls Claude live, on
+    request. Gated behind `ENABLE_PATIENT_QA` (env var, default on) and a simple per-minute rate
+    limit: there's still no authentication anywhere in this API, so both exist specifically to
+    bound how many real (billed) Claude calls an unauthenticated caller can trigger. Only
+    already-de-identified evidence (src.digital_twin.clinical_evidence, already scrubbed by
+    Phase 1's de-identification before it was ever persisted) is ever sent to the Claude API for
+    this feature -- real patient data would need an appropriate agreement with the model
+    provider and real authentication in front of this endpoint first (see PROGRESS.md).
+
+    403 if the feature is disabled; 404 if no twin exists for `patient_id` (nothing to answer
+    questions about yet); 429 if the rate limit is exceeded; 503 if the feature is enabled but
+    no ANTHROPIC_API_KEY is configured -- checked in that order, all before a real Claude client
+    is ever constructed, so a missing API key never masks which of those is actually the
+    reason. `found=False` always means the exact fixed "I couldn't find that in this patient's
+    records." text, never a partial or unsupported claim -- src.patient_qa.reasoning's citation
+    whitelist enforces this before this route ever sees the result.
+    """
+    if not ENABLE_PATIENT_QA:
+        raise HTTPException(status_code=403, detail="Patient Q&A is disabled (set ENABLE_PATIENT_QA=true to enable)")
+
+    if get_twin(db, patient_id) is None:
+        raise HTTPException(status_code=404, detail=f"No digital twin found for patient_id={patient_id!r}")
+
+    if not patient_qa_rate_limiter.allow():
+        raise HTTPException(status_code=429, detail="Rate limit exceeded for patient Q&A -- try again in a minute")
+
+    try:
+        client = get_qa_client()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    result = answer_patient_question_and_log(client, db, patient_id, body.question)
+
+    return AskResponse(
+        patient_id=patient_id,
+        question=body.question,
+        found=result["found"],
+        answer=result["answer"],
+        sources=[_format_source(s) for s in result["sources"]],
+    )

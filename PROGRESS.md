@@ -2,17 +2,18 @@
 
 ## Current Phase
 
-Phase 16A -- Clinician-facing redesign: data foundation (age/sex, persisted EMR timeline/notes,
-DISPLAY_DATES)
+Phase 16B -- Clinician-facing redesign: patient Q&A backend (src/patient_qa/, POST
+/patient/{id}/ask)
 
 ## Status
 
 Phase 16 is a new, separately-scoped initiative (clinician-facing UI redesign + per-patient
 "Ask" question answering) building on top of Phases 13-15, broken into five sub-phases (A-E)
-per an explicit plan the user approved before any code was written. Phase 16A is complete;
-16B-16E (patient Q&A backend, new read endpoints, UI redesign, final verification) are not yet
-started. See this phase's own completed notes below for the full writeup, and Next Steps for
-what 16B-16E will build.
+per an explicit plan the user approved before any code was written. Phases 16A and 16B are
+complete; 16C-16E (new read endpoints, UI redesign, final verification) are not yet started.
+See this phase's own completed notes below for the full writeup -- including two real bugs
+found and fixed by actually running this against real data and a real container, not just the
+mocked automated test suite -- and Next Steps for what 16C-16E will build.
 
 | Phase | Name | Status |
 |---|---|---|
@@ -33,7 +34,7 @@ what 16B-16E will build.
 | 14 | Missing-data detection (refinement) | Complete |
 | 15 | Identity-mapping table (refinement) | Complete |
 | 16A | Clinician redesign -- data foundation (refinement) | Complete |
-| 16B | Clinician redesign -- patient Q&A backend (refinement) | Not started |
+| 16B | Clinician redesign -- patient Q&A backend (refinement) | Complete |
 | 16C | Clinician redesign -- new read endpoints (refinement) | Not started |
 | 16D | Clinician redesign -- UI redesign (refinement) | Not started |
 | 16E | Clinician redesign -- final verification (refinement) | Not started |
@@ -1158,6 +1159,128 @@ request" rule -- see 16B). Phase A is the data foundation: nothing user-facing c
       exposed through any endpoint yet (Phase 16C); existing endpoints/UI are unaffected and
       every pre-16A test still passes unchanged.
 
+**Phase 16B -- Clinician-facing redesign, patient Q&A backend**: `src/patient_qa/` -- a Claude
+tool-use loop that answers one clinician's question about one specific, already-selected
+patient, grounded entirely in that patient's own stored records. A genuinely different
+capability from Phase 5's fusion layer (which reasons over a *cluster's* structured embedding
+summary to produce a research hypothesis, via a single forced tool call) -- this is multi-turn,
+per-patient, and the first thing in this API that calls Claude live, on request. Two real bugs
+were found and fixed by actually exercising this against real data and a real container, not
+just the mocked automated suite -- see below.
+- [x] `src/patient_qa/tools.py` -- `PatientToolkit`, constructed once per question, closed over
+      exactly one `patient_id` (and `version`). This is the actual mechanism behind "answers
+      must not include other patients' data": there is no parameter anywhere in this module a
+      tool call could use to ask about a different patient -- not a prompt instruction Claude
+      could ignore, but a structural impossibility. Lookup methods: `get_demographics`
+      (sex/current_age_years, never a birthDate), `get_conditions`, `get_medications`,
+      `get_symptoms`, `get_labs`, `get_notes` (de-identified excerpts),
+      `get_wearable_summary`/`get_genomic_summary` (the existing domain summaries, not new
+      per-window/per-pathway-gene evidence -- deliberately coarser than the EMR timeline, per
+      the original plan), `get_data_quality_flags` (only domains actually flagged). Every
+      lookup's results get a stable `evidence_id` and are remembered in
+      `PatientToolkit.surfaced_evidence` -- the whitelist a final answer's citations are
+      checked against.
+- [x] **Real bug #1, found running `scripts/run_patient_qa_question_sweep.py` against real
+      data for the first time:** `get_conditions()`/`get_medications()` initially returned
+      *every* persisted event of that type regardless of source, including note-derived
+      diagnosis/medication matches -- `nlp_extraction.py`'s "first significant word" heuristic,
+      which occasionally produces a generic non-clinical word ("history", "social") instead of
+      an actual diagnosis (already documented as harmless-when-mean-pooled-into-an-embedding
+      since Phase 9, which is exactly why `src/emr_pipeline/summary.py`'s plain-language
+      summary card already filters to `source == "structured"` only for these two event types).
+      Before the fix, `get_conditions()` for one real patient returned 752 "conditions" (mostly
+      noise); after filtering to match Phase 9's existing rule exactly, 43. Nearly every
+      question in the first live sweep run came back "I couldn't find that in this patient's
+      records" even for "What conditions does this patient have?" -- not a hallucination-
+      whitelist failure, but Claude correctly declining to confidently cite a wall of garbage.
+      Symptoms are exempt from this filter (always note-derived, always from the clean, curated
+      `SYMPTOM_LEXICON`, same as Phase 9).
+- [x] `src/patient_qa/reasoning.py` -- the tool-use loop (`tool_choice={"type": "any"}` so
+      Claude can never slip a plain-text reply past the citation check; capped at
+      `MAX_TOOL_ITERATIONS=6`, degrading to the fallback if exceeded) and the traceability
+      guarantee, generalized from Phase 5's single-forced-tool-call version to this module's
+      multi-turn case: every citation in a final `answer_question` call must be an
+      `evidence_id` the toolkit actually surfaced earlier in *that* conversation, or the whole
+      answer is rejected (`UngroundedAnswerError`) -- "reject, don't repair," same posture as
+      Phase 5 toward a hallucinated `source_embedding_id`. `found=False` always means the exact
+      fixed `CANNOT_FIND_MESSAGE` ("I couldn't find that in this patient's records.") string,
+      regardless of whatever text Claude may have drafted -- guaranteed by code, not by the
+      model following instructions. `answer_patient_question_and_log()` wraps this with audit
+      logging (`pipeline_stage="patient_qa"`) that a question was asked and which model
+      answered it -- **never the question text itself**, per the user's explicit instruction
+      (a distinct audit `action` value,
+      `answer_patient_question_rejected_ungrounded_answer`, for the rejected case, so that
+      failure mode is visible in the audit trail without ever risking a half-formed unsafe
+      answer leaking into it).
+- [x] `src/patient_qa/rate_limit.py` -- `RateLimiter`/`patient_qa_rate_limiter`: one global
+      fixed-window per-minute counter (`PATIENT_QA_RATE_LIMIT_PER_MINUTE`, default 10) -- not
+      keyed per caller, since there's no caller identity to key on without authentication. Per
+      the user's explicit instruction: this and the `ENABLE_PATIENT_QA` flag below exist
+      specifically because there's still no authentication anywhere in this API, and this
+      endpoint is the first one that costs real money per call.
+- [x] `POST /patient/{id}/ask` (`api/main.py`) -- gated behind `ENABLE_PATIENT_QA` (env var,
+      default on for the local demo) and `patient_qa_rate_limiter`. Checks, in order: feature
+      enabled (403) -> twin exists (404) -> rate limit (429) -> API key configured (503) ->
+      only then calls Claude.
+- [x] **Real bug #2, found running this in Docker (not caught by the mocked pytest suite,
+      which never tested against an environment with no `ANTHROPIC_API_KEY` at all):** the
+      Anthropic client was originally built via `Depends(get_qa_client)`, a FastAPI dependency
+      -- which FastAPI resolves (constructing a real client) for *every* request before the
+      route body runs, regardless of the `ENABLE_PATIENT_QA`/twin-exists/rate-limit checks
+      inside it. A container with no `ANTHROPIC_API_KEY` configured (true by default: `.env`
+      is both gitignored and dockerignored, so a fresh image never has one baked in) turned
+      every one of those checks into an unconditional 500, including `ENABLE_PATIENT_QA=false`
+      and an unknown patient_id -- the exact opposite of "gracefully disabled." Fixed by making
+      `get_qa_client()` a plain function called explicitly inside the route body, *after* those
+      three checks, with its own `RuntimeError` -> 503 handling -- confirmed by reproducing the
+      exact failing requests against a rebuilt container afterward (403/404/503 now, not 500).
+      Tests were updated to monkeypatch `api_main.get_qa_client` directly (a plain function)
+      instead of `app.dependency_overrides` (which only intercepts declared `Depends(...)`
+      parameters, and would have hidden this exact bug from the test suite the same way it hid
+      it from local testing) -- plus two new regression tests asserting 403 and 503 fire
+      correctly with no API key configured at all.
+- [x] **Documented per the user's explicit instruction:** only already-de-identified evidence
+      (`src.digital_twin.clinical_evidence`, scrubbed by Phase 1's de-identification before it
+      was ever persisted -- see `src/patient_qa/tools.py`'s module docstring) is ever sent to
+      the Claude API for this feature. Real (non-synthetic) patient data would need an
+      appropriate data-processing agreement with the model provider, and real authentication in
+      front of this endpoint, neither of which this project has or claims to have -- see Known
+      Issues.
+- [x] Tests: `tests/test_patient_qa.py` (new, 17 tests) -- grounded answer with a valid
+      citation; the exact `CANNOT_FIND_MESSAGE` wording regardless of Claude's drafted text;
+      rejection of a fabricated citation and of `found=true` with no citations at all; the loop
+      degrading safely when Claude calls no tool or never answers within
+      `MAX_TOOL_ITERATIONS`; multiple tool calls across turns all becoming valid citation
+      targets; `PatientToolkit` never returning another patient's evidence (and the same
+      guarantee through the full `answer_patient_question()` path, same question asked of two
+      different patients); audit logging without the question text, and the distinct rejected-
+      answer audit action; the structured-only noise filter (regression test for real bug #1);
+      `get_data_quality_flags()`/`get_demographics()` correctness; `RateLimiter`'s window/reset
+      behavior. `tests/test_api.py` (+14 tests) -- the endpoint's grounded-answer shape
+      (including `date_display`), not-found response, graceful (not-500) handling of a
+      fabricated citation, 404/403/429, cross-patient isolation at the API layer, and the two
+      new regression tests for real bug #2 (403 and 503 with no API key configured, in that
+      order, never masked by a 500); extended the existing real-database identifier-leak test
+      to `POST /ask` and its evidence panel (mocked Claude client echoing back every piece of
+      real persisted evidence for every real patient, so a leak in the underlying data would
+      still surface here even without a live model call).
+- [x] **Live verification, per the user's explicit test requirement ("ten example questions on
+      the real 5 patients") -- partially completed, blocked on account credits.**
+      `scripts/run_patient_qa_question_sweep.py` (new, committed, matching
+      `scripts/run_simulated_gap_demo.py`'s "manual script, not part of the automated suite"
+      convention -- a live sweep across 5 patients x 10 questions is real cost and genuinely
+      nondeterministic model behavior, not something to gate CI on) ran against the real
+      `ANTHROPIC_API_KEY` and real database; got partway through patient-4 (of 5) before hitting
+      `anthropic.BadRequestError: Your credit balance is too low to access the Anthropic API`
+      -- a billing issue, not a bug in this feature. This run is exactly what surfaced real bug
+      #1 above (before the fix, almost every answer came back "not found"); after the fix,
+      spot-checked results were correctly grounded (e.g. "What is this patient's sex and
+      approximate age?" -> "This patient is male, approximately 65 years old." with 1 citation,
+      for all patients reached) or correctly "not found" (e.g. "Has this patient been diagnosed
+      with diabetes?" for patients without that diagnosis). **Needs a full re-run once the
+      account has credits again** -- not yet done for all 5 patients x all 10 questions; see
+      Next Steps.
+
 ## Test Status
 
 Verified in both environments:
@@ -1527,8 +1650,64 @@ twin; confirmed via direct query that `demographics` is populated for every pati
 5647 `clinical_events`/184 `clinical_notes` rows now exist, both inside the Docker image (baked
 in, scenario 1) and through the volume-mounted host database (scenario 2).
 
+**Phase 16B -- Clinician redesign, patient Q&A backend (2026-11-11)**, 31 new tests (17 in
+`tests/test_patient_qa.py`, new file; 14 in `test_api.py`, including 2 regression tests for the
+`Depends(...)`-ordering bug):
+
+Local venv:
+```
+270 passed, 1 warning in 267.10s (0:04:27)
+```
+
+Docker (`docker compose build` then `docker compose run --rm app pytest -q`):
+```
+270 passed in 504.71s (0:08:24)
+```
+
+All 270 tests, across all fourteen test files, pass in both environments. No schema change
+this sub-phase, so the 3-scenario DB check wasn't re-run -- just the full suite, in both
+environments, plus the two real-bug reproductions below.
+
+Also verified end-to-end outside pytest (this is where both real bugs in this phase's completed
+notes above were actually found, not in the mocked suite):
+1. `scripts/run_patient_qa_question_sweep.py` run against the real `ANTHROPIC_API_KEY` and
+   real database -- surfaced real bug #1 (the note-derived noise flooding `get_conditions()`),
+   confirmed fixed by spot-checking grounded answers after the fix, then hit a real account
+   credit limit partway through patient-4 of 5 (not a bug -- see this phase's completed notes
+   and Next Steps for the still-needed full re-run).
+2. Rebuilt the Docker image after fixing real bug #2 and reproduced the exact three failing
+   requests from before the fix against a fresh container with no `ANTHROPIC_API_KEY`
+   configured: `ENABLE_PATIENT_QA=false` now correctly returns 403 (was 500), an unknown
+   `patient_id` now correctly returns 404 (was 500), and a real patient with the feature
+   enabled but no API key now correctly returns 503 (was 500) -- all three confirmed via direct
+   `curl` against the running container, not just inferred from the code change.
+
 ## Known Issues / Blockers
 
+- `POST /patient/{id}/ask` (Phase 16B) is the first endpoint in this API that costs real money
+  per call and the first with no built-in authentication protecting that cost -- `ENABLE_PATIENT_QA`
+  (default on) and a per-minute rate limit (`PATIENT_QA_RATE_LIMIT_PER_MINUTE`, default 10,
+  global and not per-caller) are the only guards. Fine for a local, single-user demo; do not
+  expose this endpoint beyond localhost or a trusted network without real authentication in
+  front of it first, same caveat as every other endpoint, but with real billing exposure on top
+  here specifically. Only already-de-identified evidence is ever sent to the Claude API for
+  this feature -- using it on real (non-synthetic) patient data would need an appropriate
+  data-processing agreement with the model provider in addition to real authentication, neither
+  of which this project has.
+- A generic Anthropic API error during `/ask` (e.g. `BadRequestError` for an exhausted account
+  credit balance, confirmed to happen for real while verifying this phase -- see Phase 16B's
+  completed notes) is not caught specially and surfaces as a plain 500, unlike the deliberately-
+  handled 403/404/429/503 cases. Not fixed in this phase -- only the specific failure modes the
+  user's four approved safeguards called for were handled; a more complete mapping of Anthropic
+  SDK exceptions to clean HTTP responses would be a reasonable follow-up if this ever runs
+  somewhere a raw 500 for a billing issue would be confusing to a real user.
+- The full 10-question x 5-patient live verification sweep (`scripts/
+  run_patient_qa_question_sweep.py`) has not yet completed end to end -- it ran out of account
+  credits partway through patient-4 of 5. The real bug it was built to catch (note-derived noise
+  flooding `get_conditions()`/`get_medications()`) was found and fixed during this same partial
+  run; what's still outstanding is confirming all 50 question/patient combinations behave
+  correctly after that fix, not finding more bugs with it. Needs a re-run once the account has
+  credits again.
 - `demographics.current_age_years` (Phase 16A) is anchored to the patient's own most recent
   recorded clinical event or note date, not to "today" -- there's no meaningful "today" for
   this retrospective synthetic data, and the real `birthDate` it was derived from is never kept
@@ -1659,20 +1838,13 @@ in, scenario 1) and through the volume-mounted host database (scenario 2).
 ## Next Steps
 
 - **In progress: Phase 16 (clinician-facing redesign + per-patient Ask).** 16A (data
-  foundation) is complete -- see its own completed notes and Test Status above. Remaining,
-  per the approved plan, one sub-phase at a time with a result shown before the next starts:
-  - **16B -- patient Q&A backend:** `src/patient_qa/` (`tools.py`: read-only lookups closed
-    over one patient_id, so Claude cannot query another patient regardless of what it asks
-    for; `reasoning.py`: a Claude tool-use loop, then the same hallucination-whitelist pattern
-    Phase 5 uses, generalized to multi-turn -- every citation in the final answer must match a
-    record actually surfaced by a tool call in that conversation, or the code rejects it and
-    falls back to "I couldn't find that in this patient's records."). New
-    `POST /patient/{id}/ask`, gated behind an `ENABLE_PATIENT_QA` env flag (default on for the
-    local demo) with a simple per-minute rate limit, since there's still no authentication.
-    Document in this file that only de-identified evidence is ever sent to the Claude API for
-    this feature, and that real patient data would need an appropriate agreement with the
-    provider and real authentication first. Audit-log that a question was asked and which
-    model answered it -- never the question text itself.
+  foundation) and 16B (patient Q&A backend) are complete -- see their own completed notes and
+  Test Status above. Remaining, per the approved plan, one sub-phase at a time with a result
+  shown before the next starts:
+  - **Carried over from 16B:** re-run `scripts/run_patient_qa_question_sweep.py` to completion
+    (all 5 patients x all 10 questions) once the Anthropic account has credits again -- it ran
+    out partway through patient-4 while verifying this phase (see Known Issues); the bug it
+    was built to catch is already found and fixed, this is just finishing the verification.
   - **16C -- new read endpoints:** `GET /patient/{id}/summary` (plain-language card: conditions
     with age-at-onset, current medications, one-line wearable/genetics summaries, "no notable
     findings" wording for a genetics domain with no signal, never a blank box) and

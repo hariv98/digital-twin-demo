@@ -185,6 +185,10 @@ already-computed, already-stored data.
   source-ID correspondence (see "Identity mapping" below), plus `disclaimer`: the full caveat
   text explaining what that correspondence actually is (and isn't); `404` if none has ever been
   recorded for that patient_id.
+- `POST /patient/{id}/ask` -- answers a clinician's question about exactly one patient, grounded
+  only in that patient's own stored records (see "Patient Q&A" below). The **only** endpoint in
+  this API that calls Claude live, on request. `403` if disabled, `404` for an unknown patient,
+  `429` if the rate limit is exceeded, `503` if enabled but no `ANTHROPIC_API_KEY` is configured.
 
 Every full-twin/per-domain/trace response also carries `missing_data` (that domain's own
 missing-data detector output, `{"missing": [...], "flagged": bool, "imputed": false}` -- see
@@ -197,6 +201,33 @@ stays available for genuine audit use, but a person-facing view defaults to the 
 None of the above endpoints require authentication -- same as every other endpoint in this
 project (see Known Issues in PROGRESS.md). Fine for a local, single-user demo; do not expose this
 API beyond localhost or a trusted network without adding access control first.
+
+### Patient Q&A ("Ask")
+
+`POST /patient/{id}/ask` (`src/patient_qa/`) lets a clinician ask a free-text question about one
+specific patient -- "What conditions does this patient have?", "When did they start asthma?" --
+and get back a plain-English answer with numbered, clickable sources. It's a Claude tool-use
+loop over read-only lookups scoped to that one patient (the lookup functions take no
+patient_id parameter Claude could change, so there is no way for it to retrieve another
+patient's data even if asked). Every claim in an answer must cite a real evidence record the
+tools actually returned during that conversation; a citation that doesn't match one, or an
+answer with no citation at all, is rejected and replaced with the fixed reply
+`"I couldn't find that in this patient's records."` -- never a guess, and never outside medical
+knowledge filling a gap.
+
+Because there's no authentication anywhere in this API yet and this is the one endpoint that
+costs real money per call, it's gated behind two env vars:
+
+```
+ENABLE_PATIENT_QA=true                # default on; set to false to disable the endpoint entirely
+PATIENT_QA_RATE_LIMIT_PER_MINUTE=10    # default 10; one global counter, not per caller
+```
+
+Only already-de-identified evidence (the same `clinical_events`/`clinical_notes` tables Phase
+1's de-identification already scrubbed before they were ever persisted) is ever sent to the
+Claude API for this feature. Using it on real, non-synthetic patient data would need an
+appropriate data-processing agreement with the model provider in addition to real
+authentication in front of the endpoint -- this project has neither, and isn't meant to.
 
 ### Missing-data detection
 
