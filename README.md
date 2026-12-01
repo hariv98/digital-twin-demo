@@ -9,8 +9,13 @@ embeddings. Those three embeddings are combined into one versioned "digital twin
 patient, and a generative semantic fusion layer (Claude) reasons across clusters of twins to
 produce structured, traceable research hypotheses -- each one linked back to the exact embeddings
 that produced it. A cross-cutting governance layer logs every pipeline run, checks processed EMR
-data for leftover PHI, and includes a bias-monitoring stub. A FastAPI backend and a Streamlit UI
-expose all of this for browsing.
+data for leftover PHI, includes a bias-monitoring stub, flags structural data gaps per domain, and
+records the demo's patient-identity convention explicitly rather than implying it's real (see
+"Identity mapping" below). A FastAPI backend exposes all of this read-only, plus one endpoint that
+answers free-text questions about a single patient, grounded in that patient's own stored records.
+A Streamlit UI, organized around a clinician-style reader (Summary / Ask / Timeline / AI insights),
+with pipeline/technical detail kept in a separate Advanced tab for developers, browses all of it
+(see "Streamlit UI tabs" below).
 
 The system is **retrospective and advisory only** -- it does not perform real-time clinical
 decision-making, and no output here is a diagnosis, prediction, or treatment recommendation.
@@ -25,8 +30,13 @@ EMR pipeline -------\
 Wearable pipeline ----> Digital Twin (per patient, versioned) --> Fusion Layer --> Hypotheses
 Genomics pipeline --/                                             (Claude, clustered)
 
-Governance layer (audit log, PHI check, fairness stub) cuts across all of the above.
-API (FastAPI) reads the twin store + hypotheses  -->  Streamlit UI
+Governance layer (audit log, PHI check, fairness stub, missing-data flags,
+identity-mapping record) cuts across all of the above.
+
+Patient Q&A (Claude, one patient at a time, grounded in that patient's own stored records)
+reads the same persisted EMR evidence the digital twin layer stores.
+
+API (FastAPI) reads the twin store + hypotheses + evidence, and answers Q&A  -->  Streamlit UI
 ```
 
 | Layer | Code | What it does |
@@ -34,18 +44,28 @@ API (FastAPI) reads the twin store + hypotheses  -->  Streamlit UI
 | EMR pipeline | `src/emr_pipeline/` | De-identifies + extracts a clinical state vector from Synthea FHIR data |
 | Wearable pipeline | `src/wearable_pipeline/` | Wearable sensor time-series -> physiological state profile ("ouch meter") |
 | Genomics pipeline | `src/genomics_pipeline/` | VCF -> GWAS + pathway aggregation -> genomic pathway profile |
-| Digital Twin | `src/digital_twin/` | Combines the three embeddings into one versioned per-patient record |
+| Digital Twin | `src/digital_twin/` | Combines the three embeddings into one versioned per-patient record; also persists per-patient EMR evidence (conditions/medications/notes) for Q&A and the Timeline tab |
 | Fusion Layer | `src/fusion_layer/` | Clusters twins, calls Claude for structured, traceable hypotheses |
-| Governance | `src/governance/` | Audit logging, PHI re-check, fairness-check stub |
-| API | `api/` | FastAPI, read-only access to twins and hypotheses |
-| UI | `app/` | Streamlit, browses the API |
+| Patient Q&A | `src/patient_qa/` | Claude tool-use loop that answers a free-text question about one patient, citing only that patient's own stored evidence |
+| Governance | `src/governance/` | Audit logging, PHI re-check, fairness-check stub, missing-data detection, identity-mapping record |
+| API | `api/` | FastAPI -- read-only access to twins/hypotheses/evidence, plus the one live Q&A endpoint |
+| UI | `app/` | Streamlit, browses the API (Summary / Ask / Timeline / AI insights / Advanced tabs) |
 
 ## Quick start (Docker)
 
 ```bash
-cp .env.example .env          # fill in ANTHROPIC_API_KEY if you want to regenerate hypotheses
+cp .env.example .env          # fill in ANTHROPIC_API_KEY to use the Ask tab or regenerate hypotheses
 docker compose up --build
 ```
+
+`ANTHROPIC_API_KEY` is only needed for two things: the Ask tab (`POST /patient/{id}/ask`) and
+regenerating hypotheses (`src/fusion_layer/`). Everything else -- Summary, Timeline, the existing
+hypotheses, Advanced -- works with no key at all, since those only ever read already-stored data.
+The key alone isn't enough for Ask to actually work, though: the Anthropic account behind it also
+needs an available credit balance. If it runs out, Ask requests fail with a real Claude billing
+error (`anthropic.BadRequestError: Your credit balance is too low...`) -- currently surfaced as a
+plain `500` from the API, since that specific failure isn't mapped to a cleaner response yet (see
+"Known limitations and open work" below).
 
 This builds one image and starts two services from it:
 
@@ -63,6 +83,31 @@ empty until you run the pipelines (see [PROGRESS.md](PROGRESS.md) for how each p
 
 To stop everything: `docker compose down`.
 
+## Streamlit UI tabs
+
+Pick a patient from the dropdown, then move between five tabs:
+
+- **Summary** -- the plain-language landing page: pseudonymous `patient_id`, age, and sex (never
+  a name, never a date of birth); current conditions and medications with a plain "started about
+  N years ago" display rather than a calendar date; symptoms; one-line wearable and genetics
+  summaries, each with its own caveat ("not a measure of pain"; a small-sample-data note). A
+  collapsed "About this data" section holds the identity-mapping disclaimer and any data-gap
+  flags, rather than a large banner.
+- **Ask** -- a free-text question box plus example-question buttons, backed by
+  `POST /patient/{id}/ask` (see "Patient Q&A" below). Every answer shows numbered sources; click
+  one to open an evidence panel (domain, record type, plain-language date, de-identified text,
+  any data-quality flag).
+- **Timeline** -- every recorded condition, medication, symptom, lab result, and note for this
+  patient, browsable directly as the same kind of evidence panel Ask's sources use.
+- **AI insights (research only)** -- the fusion layer's cross-patient hypotheses for this patient,
+  under an explicit research-only label (not a diagnosis or a finding about this patient alone).
+  A cluster-level hypothesis can legitimately cite other patients too; this tab shows that
+  citation but never that other patient's actual clinical content.
+- **Advanced** -- developer-facing detail, split into its own nested tabs: **Technical Detail**
+  (raw embeddings, pipeline versions, per-domain provenance, the full identity-mapping record),
+  **Audit Log**, **Search** (the whitelisted cross-patient field search), and **Simulated Gaps
+  Demo**.
+
 ## Project layout
 
 ```
@@ -71,7 +116,9 @@ src/wearable_pipeline/  Wearable time-series -> physiological state profile ("ou
 src/genomics_pipeline/  GWAS + pathway aggregation -> genomic pathway profile
 src/digital_twin/       Digital Twin Abstraction Layer (combines the three embeddings)
 src/fusion_layer/       Generative Semantic Fusion Layer
-src/governance/         De-identification checks, audit logging, fairness stub
+src/patient_qa/         Patient Q&A ("Ask") -- Claude tool-use loop, citation-checked
+src/governance/         De-identification checks, audit logging, fairness stub, missing-data
+                        detection, identity-mapping record
 src/db/                 SQLAlchemy engine/session, swappable via DATABASE_URL
 migrations/             Alembic migrations -- every schema change goes through one, see
                          Schema migrations below
@@ -165,6 +212,10 @@ already-computed, already-stored data.
 - `GET /patient/{id}/emr`, `/genomic`, `/wearable` -- just one domain's embedding + pipeline_version
 - `GET /patient/{id}/hypotheses` -- stored hypotheses citing this patient, each with its
   `source_embedding_ids` (traceability references)
+
+The next four endpoints are the **query and trace layer**: answering "where did this come from"
+for any domain value or hypothesis without needing direct database access.
+
 - `GET /patient/{id}/audit-log` -- every audit log row for this patient (pipeline runs, twin
   assembly), most recent first; `200` + an empty list for a patient with no history yet
 - `GET /patient/{id}/trace/{domain}` -- one domain's data joined with that domain's own audit
@@ -346,6 +397,52 @@ or inside Docker:
 docker compose run --rm app pytest
 ```
 
-111 tests across ten test files, covering all seven phases (EMR, wearable, genomics, digital twin
-+ orchestration, fusion layer, governance, API, Alembic migrations) -- pass in both environments.
-See PROGRESS.md's Test Status section for the full history and per-phase breakdown.
+Tests that run a real ML pipeline (EMR/wearable/genomics, end to end) are marked `slow`
+(`pytest.ini`). During development, skip them for a fast feedback loop:
+
+```bash
+pytest -m "not slow"               # fast subset, seconds
+pytest -m "not slow" -n auto       # same, in parallel (needs pytest-xdist, already in requirements.txt)
+```
+
+Run the full suite, including the slow tests, at least once before committing. Covers every
+phase (EMR, wearable, genomics, digital twin + orchestration, fusion layer, patient Q&A,
+governance -- including missing-data detection and identity mapping -- API, the Streamlit UI,
+and Alembic migrations), plus privacy/no-raw-identifier and citation-whitelist checks across all
+of them. See PROGRESS.md's Test Status section for the current pass count and full per-phase
+history.
+
+## Known limitations and open work
+
+This is a demo, not a production system. The most important caveats, kept short here --
+PROGRESS.md's "Known Issues / Blockers" and "Next Steps" sections have the full detail,
+including how/why each one was found:
+
+- **No authentication on any endpoint.** Every API route, including Ask, is reachable by anyone
+  who can reach the port. Fine for a local, single-user demo; do not expose this beyond
+  localhost or a trusted network without adding real access control first.
+- **Ask costs real money per call and has no auth to protect that.** `ENABLE_PATIENT_QA` (env
+  flag, default on) and a global per-minute rate limit are the only guards. A generic Anthropic
+  API error (e.g. an exhausted credit balance) is not specially handled yet and surfaces as a
+  plain `500`, unlike the deliberately-handled `403`/`404`/`429`/`503` cases.
+- **The EMR, wearable, and genomics source datasets are three independent public datasets with
+  disjoint patient identities** -- "patient-1" in one domain has no real connection to
+  "patient-1" in another. The pairing used throughout this demo is an explicit, arbitrary
+  convention, persisted and disclosed via `GET /patient/{id}/identity-mapping` and the UI's
+  "About this data" section (`mapping_method="demo-convention"`) -- never presented as a claim
+  that these are the same real person.
+- **The genomics pipeline runs against a small, hand-crafted placeholder VCF** (10 variants, one
+  chromosome), not real 1000 Genomes data -- the public mirrors were unreachable when this was
+  built. Pathway enrichment scores from it are illustrative of the pipeline mechanics, not real
+  genetic findings.
+- **Missing-data detection flags gaps but never fills them in** (`imputed` is always `false`).
+  The "Simulated Gaps Demo" tab demonstrates the detector on deliberately corrupted *copies* of
+  fixture data, never on the real 5-patient database.
+- **The fairness-check stub is not a validated bias finding** -- a 5-patient cohort is too small
+  for any subgroup statistic to mean anything, and there are no real outcome labels to check
+  against yet.
+- **No real-time deployment.** Everything here is retrospective and advisory-only by design; this
+  project does not perform or support real-time clinical decision-making.
+
+See [PROGRESS.md](PROGRESS.md) for the full phase-by-phase build log, every bug found and how it
+was fixed, and the complete, current list of known issues and next steps.
