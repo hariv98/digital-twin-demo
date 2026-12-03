@@ -9,6 +9,7 @@ sparse to compute reliable HRV from directly (see feature_extraction.py) so it i
 here; BVP is used instead as the basis for peak detection.
 """
 
+import re
 from pathlib import Path
 
 import numpy as np
@@ -34,9 +35,16 @@ def _load_tags(path: Path) -> list[float]:
     return sorted(float(v) for v in values)
 
 
+def _natural_sort_key(name: str) -> list:
+    """Splits digit runs out so they compare as numbers: "S2" < "S10" (plain string sorting
+    puts "S10" before "S2"). Subject order matters because the demo-convention pairing pairs
+    patients by position -- see src/digital_twin/demo_pairing.py."""
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", name)]
+
+
 def discover_subjects(raw_dir) -> list[str]:
     raw_dir = Path(raw_dir)
-    return sorted(p.name for p in raw_dir.iterdir() if p.is_dir())
+    return sorted((p.name for p in raw_dir.iterdir() if p.is_dir()), key=_natural_sort_key)
 
 
 def discover_sessions(subject_dir) -> list[str]:

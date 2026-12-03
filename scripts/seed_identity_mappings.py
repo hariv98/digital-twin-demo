@@ -23,33 +23,29 @@ if __name__ == "__main__" and __package__ is None:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.db.session import SessionLocal
-from src.emr_pipeline.fhir_loader import discover_patient_bundles, load_patient_bundle
+from src.digital_twin.demo_pairing import MAPPING_METHOD, build_demo_pairing
 from src.governance.identity_mapping import record_identity_mapping
 
 MAPPED_BY = "scripts/seed_identity_mappings.py"
-MAPPING_METHOD = "demo-convention"
-
-WEARABLE_SUBJECT_IDS = ["S1", "S2", "S3", "S4", "S5"]
-GENOMIC_SAMPLE_IDS = ["HG00096", "HG00097", "HG00099", "HG00100", "HG00101"]
 
 
 def main() -> None:
-    emr_patient_ids = [
-        load_patient_bundle(p, "emr-v0.1.0").patient_id for p in discover_patient_bundles("data/raw/emr")
-    ]
+    # Pairs by position over whatever is on disk (data/raw/emr, data/raw/wearable,
+    # data/raw/genomics) -- for the original 5-patient data this reproduces exactly the
+    # previously hard-coded S1..S5 / HG00096,HG00097,HG00099,HG00100,HG00101 lists.
+    pairing = build_demo_pairing()
+    if not pairing.mappings:
+        raise SystemExit(f"Nothing to pair -- source IDs found per domain: {pairing.source_counts}")
 
     db = SessionLocal()
     try:
-        for i, (emr_id, wearable_id, genomic_id) in enumerate(
-            zip(emr_patient_ids, WEARABLE_SUBJECT_IDS, GENOMIC_SAMPLE_IDS)
-        ):
-            patient_id = f"patient-{i + 1}"
+        for entry in pairing.mappings:
             mapping = record_identity_mapping(
                 db,
-                patient_id=patient_id,
-                emr_patient_id=emr_id,
-                wearable_subject_id=wearable_id,
-                genomic_sample_id=genomic_id,
+                patient_id=entry["patient_id"],
+                emr_patient_id=entry["emr_patient_id"],
+                wearable_subject_id=entry["wearable_subject_id"],
+                genomic_sample_id=entry["genomic_sample_id"],
                 mapping_method=MAPPING_METHOD,
                 mapped_by=MAPPED_BY,
             )

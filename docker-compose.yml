@@ -9,6 +9,7 @@ services:
       - ./data:/app/data
     environment:
       - DATABASE_URL=${DATABASE_URL:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
 
   # Streamlit demo UI (app/main.py) -- same image as `app` above, just a different command, so
   # it shares the same dependencies without a second Dockerfile. Talks to `app`'s API over the
