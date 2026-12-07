@@ -41,3 +41,8 @@ chroma_db/
 # data/raw/genomics_snpeff_db/.
 /data/raw/genomics_snpeff_db/*
 !/data/raw/genomics_snpeff_db/.gitkeep
+
+# Handoff bundle (scripts/build_handoff_bundle.py) -- large, and would duplicate data already
+# excluded above; hand off this file directly, not through git. See HANDOFF.md.
+/handoff_bundle.zip
+/handoff_bundle.zip.sha256
