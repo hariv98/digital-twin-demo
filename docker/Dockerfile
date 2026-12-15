@@ -32,6 +32,11 @@ RUN python -c "from transformers import AutoTokenizer, AutoModel; AutoTokenizer.
 COPY . .
 
 ENV PYTHONPATH=/app
+# Cap PyTorch/OpenMP threads. Left unset, torch starts one thread per CPU Docker reports, and on
+# many-core hosts those threads mostly contend with each other: on a 22-CPU Docker Desktop VM a
+# Bio_ClinicalBERT forward pass took 2.3 s at 22 threads vs. 0.054 s at 8 (see PROGRESS.md,
+# Phase 16E). Override per run with `-e OMP_NUM_THREADS=...` if needed.
+ENV OMP_NUM_THREADS=8
 
 EXPOSE 8000
 

@@ -1995,13 +1995,13 @@ the edge of its memory limit within minutes and was stopped by hand.
   around it by testing against copies (`DATABASE_URL` pointing at a temp copy, or a copied
   `data/` mounted instead of the real one); a lasting fix would point the test session at a
   temporary database by default.
-- **PyTorch thread oversubscription in Docker on many-core hosts** (found in Phase 16E). With no
-  `OMP_NUM_THREADS` set, torch starts one thread per reported CPU (22 on the new owner's
-  machine), and Bio_ClinicalBERT ran about 43 times slower than at 8 threads. This affects
-  every EMR pipeline run in Docker -- the slow tests, `scripts/rebuild_demo_db.py`, and any
-  future in-app pipeline trigger -- not just tests. Not yet fixed in project config; the likely
-  fix is `ENV OMP_NUM_THREADS=8` in `docker/Dockerfile` (or the same in
-  `docker-compose.yml`). Until then, pass `-e OMP_NUM_THREADS=8` by hand.
+- **Fixed (Phase 16E follow-up): PyTorch thread oversubscription in Docker on many-core
+  hosts.** With no `OMP_NUM_THREADS` set, torch started one thread per reported CPU (22 on the
+  new owner's machine), and Bio_ClinicalBERT ran about 43 times slower than at 8 threads --
+  affecting every EMR pipeline run in Docker (slow tests, `scripts/rebuild_demo_db.py`), not
+  just tests. `docker/Dockerfile` now sets `ENV OMP_NUM_THREADS=8`, so every container from the
+  image gets it by default; override with `-e OMP_NUM_THREADS=...` if a host needs a different
+  value. Local (non-Docker) runs on a many-core machine may still want it set by hand.
 - Docker Desktop needs about 6 GB of RAM for the slow tests (at 2 GB the full suite was killed by
   the out-of-memory killer), and `pytest -n auto` should not be used in Docker on a many-core
   host with limited RAM -- each worker loads its own copy of the NLP models.
@@ -2173,9 +2173,8 @@ the edge of its memory limit within minutes and was stopped by hand.
     again in 16C or 16D (explicit user instruction: don't run the live sweep unless asked).
   - Try the Ask tab in the browser once there's a key with credit (costs a little per
     question) -- the one tab the 2026-12-14 click-through didn't cover.
-- Set `OMP_NUM_THREADS` in the Docker config (see Known Issues) so EMR pipeline runs in Docker
-  aren't throttled on many-core hosts, and make the test suite use a temporary database by
-  default, so running it can never change the real `twin.db`.
+- Make the test suite use a temporary database by default, so running it can never change the
+  real `twin.db` (see Known Issues). (`OMP_NUM_THREADS` is now set in `docker/Dockerfile`.)
 - First real run of `scripts/rebuild_demo_db.py` (Phase 16E) -- against a scratch
   `DATABASE_URL` first, never the real `twin.db` -- to confirm it reproduces the current
   5-patient twins end to end. `HANDOFF.md`'s from-scratch step 6 (hand-pasted Python with the

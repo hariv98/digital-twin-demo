@@ -196,7 +196,7 @@ touch a database that already has twins unless you pass `--append`, and only cal
 (paid) with `--with-hypotheses`. Start with a dry run, which writes nothing:
 
 ```bash
-docker compose run --rm -e OMP_NUM_THREADS=8 app python scripts/rebuild_demo_db.py --dry-run
+docker compose run --rm app python scripts/rebuild_demo_db.py --dry-run
 ```
 
 To rebuild without touching `data/processed/twin.db`, point `DATABASE_URL` at a different file
@@ -420,15 +420,15 @@ pytest -m "not slow"               # fast subset, seconds
 pytest -m "not slow" -n auto       # same, in parallel (needs pytest-xdist, already in requirements.txt)
 ```
 
-Three things to know before running tests in Docker (all found during Phase 16E, see PROGRESS.md):
+Things to know before running tests in Docker (all found during Phase 16E, see PROGRESS.md):
 
 - **The suite writes audit rows to whatever database it finds**, including the real
   `data/processed/twin.db` if your `./data` folder is mounted. To keep that file unchanged,
   mount a copy of `data/` instead, e.g.
   `docker run --rm -v /path/to/data_copy:/app/data digital-twin-demo-app pytest`.
-- **Set `OMP_NUM_THREADS=8`** (`-e OMP_NUM_THREADS=8`) on a machine with many CPU cores.
-  Without it, PyTorch starts one thread per core, and the slow tests can run more than 40 times
-  slower.
+- **`OMP_NUM_THREADS=8` is set in the Docker image** (`docker/Dockerfile`). Without it, PyTorch
+  starts one thread per CPU core, and on a many-core machine the slow tests ran more than 40
+  times slower. If you run tests outside Docker on such a machine, set it yourself.
 - **Give Docker Desktop about 6 GB of RAM** for the slow tests, and don't use `-n auto` in
   Docker: each worker loads its own copy of the NLP models.
 
