@@ -2,16 +2,19 @@
 
 ## Current Phase
 
-Phase 16D -- Clinician-facing redesign: UI redesign (app/main.py rewritten into
-Summary | Ask | Timeline | AI insights (research only) | Advanced)
+Phase 16E -- Clinician-facing redesign: final verification (project handed over from
+Ishwarya to Hari) -- complete; the paid Ask sweep carried over from 16B is still deferred
 
 ## Status
 
 Phase 16 is a new, separately-scoped initiative (clinician-facing UI redesign + per-patient
 "Ask" question answering) building on top of Phases 13-15, broken into five sub-phases (A-E)
-per an explicit plan the user approved before any code was written. Phases 16A-16D are
-complete; 16E (final verification) is not yet started. See this phase's own completed notes
-below for the full writeup, and Next Steps for what 16E will build.
+per an explicit plan the user approved before any code was written. Phases 16A-16E are
+complete: full suite 302/302 in Docker, Docker 3-scenario check passed, and a real-browser
+click-through by the user on 2026-12-14 (patient-1: Summary, Timeline, AI insights, Advanced --
+all worked), with no Claude API calls made. Still outstanding: the paid Ask sweep (carried over
+from 16B), and a browser check of the Ask tab itself -- see Phase 16E's completed notes below
+and Next Steps.
 
 Starting this phase, the testing workflow also changed per explicit user instruction: slow
 tests (ones that run a real ML pipeline) are now marked `@pytest.mark.slow` and skippable with
@@ -43,7 +46,7 @@ below for the full detail on what got marked and why.
 | 16B | Clinician redesign -- patient Q&A backend (refinement) | Complete |
 | 16C | Clinician redesign -- new read endpoints (refinement) | Complete |
 | 16D | Clinician redesign -- UI redesign (refinement) | Complete |
-| 16E | Clinician redesign -- final verification (refinement) | Not started |
+| 16E | Clinician redesign -- final verification (refinement) | Complete (paid Ask sweep deferred) |
 
 ## Completed
 
@@ -1433,6 +1436,61 @@ only) | Advanced`, backed by 16A-16C's data/endpoints.
       click-through is still worth doing (see Next Steps / the verification checklist handed to
       the user for this phase).
 
+**Phase 16E -- Clinician-facing redesign, final verification** (2026-12-03 to 2026-12-14). The
+project was handed over from Ishwarya to Hari at the start of this sub-phase, on a fresh fork
+(`origin` = Hari's fork, `upstream` = Ishwarya's repo). Ground rules set by the new owner: no
+Claude API calls or anything else that costs money, and never modify or rebuild the real
+`data/processed/twin.db` (back it up before any step that could write to it).
+- [x] Handoff: Ishwarya's gitignored data (`twin.db`, `chroma_db/`, `simulated_gap_demo.json`,
+      `data/raw/wearable/S1-S5`, `data/raw/genomics_snpeff_db/GRCh37.75/`) put in place by
+      hand; her upstream commit `a0110f4` (`HANDOFF.md`, `scripts/build_handoff_bundle.py`)
+      merged into the working branch. `twin.db` was confirmed to be at the current Alembic head
+      (`c07eb8be84dc`) with 5 patients and 20 twin versions, and was backed up (SQLite backup API,
+      integrity-checked) to a folder outside the repo before any verification step
+- [x] Found and fixed a real Docker bug: the Ask tab could never work under `docker compose`,
+      even with a key in `.env`, because `docker-compose.yml` passed only `DATABASE_URL` into
+      the `app` container and `.dockerignore` keeps `.env` out of the image -- so the API always
+      saw no key and returned 503. Fixed with one line (`ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}`,
+      read from `.env` at `docker compose up` time; the key itself is never in a tracked file)
+- [x] `scripts/rebuild_demo_db.py` (new) -- one command that rebuilds the demo database from
+      `data/raw/`, replacing the hand-run Python-shell steps the database was originally built
+      with: pre-flight checks for every input (reports everything missing at once), the
+      demo-convention pairing, migrations, identity mappings, twin assembly; refuses a database
+      that already has twins unless `--append`; hypotheses only with `--with-hypotheses` (paid);
+      `--dry-run` writes nothing. `--dry-run` was run against a copy of the handed-over data:
+      every pre-flight check passed, and the 5 pairings it printed match the `identity_mappings`
+      stored in the real `twin.db` exactly. A full (writing) run has **not** been done yet -- it
+      would write to the real `twin.db`, which was off-limits this sub-phase
+- [x] `src/digital_twin/demo_pairing.py` (new) -- the positional demo-convention pairing, now
+      discovered from whatever data is on disk instead of hand-typed 5-patient ID lists
+      (`scripts/seed_identity_mappings.py` now uses it too). A test confirms it reproduces the
+      original pairing exactly
+- [x] Fixed a latent ordering bug: `discover_subjects()` sorted wearable subject folders as plain
+      strings, so past 9 subjects `S10` would sort before `S2` and silently shift the positional
+      pairing. Now sorts by number. The order of the existing S1-S5 is unchanged
+- [x] Full test suite green in Docker (302 passed; see Test Status), with both
+      `twin.db`-dependent leak tests and every slow test run against **copies** of the real data,
+      never the live files -- see Known Issues for why that matters
+- [x] Docker 3-scenario check, read-only GET requests only: (1) the database baked into the
+      image, no volume -- 5 patients, every endpoint 200, `/demo/simulated-gaps` 404 as designed
+      (that JSON isn't baked in); (2) `docker compose up` with the volume-mounted live database --
+      same 5 patients and timeline counts, simulated-gaps 200; (3) a fresh empty `DATABASE_URL` --
+      startup migration created all 7 tables at head, `/patients` empty, unknown patient 404. The
+      baked-in `twin.db`'s sha256 matched the host file exactly
+- [x] Found the cause of extremely slow ML runs in Docker on this machine: PyTorch defaulted to
+      22 threads (one per CPU Docker reported), and on this Hyper-V VM they mostly contend with
+      each other -- one Bio_ClinicalBERT forward pass took 2.3 s at 22 threads vs. 0.054 s at 8
+      (measured). With `OMP_NUM_THREADS=8`, the slow EMR test file went from over an hour
+      unfinished to 4.7 minutes. Not yet fixed in the project's own config -- see Known Issues
+- [x] Real-browser click-through of the redesigned UI (carried over from 16D) -- done by hand
+      by the user on 2026-12-14 against the running `docker compose` demo (the Chrome automation
+      extension wasn't available in this environment): patient-1's Summary, Timeline, AI
+      insights, and Advanced tabs all worked. Not covered: the Ask tab (a live question costs
+      money), and patients 2-5 in the browser (their endpoints were checked over HTTP in the
+      3-scenario check above)
+- [ ] Paid 10-question x 5-patient Ask sweep (carried over from 16B) -- not run (no paid calls
+      this sub-phase)
+
 ## Test Status
 
 Verified in both environments:
@@ -1892,7 +1950,61 @@ extension was not connected in this environment -- so the exact-click verificati
 handed to the user for this phase is still outstanding on a real browser, though the headless
 `AppTest`-based suite above does exercise the real script end to end.
 
+**Phase 16E -- Clinician redesign, final verification (2026-12-14)**, 8 new tests in
+`tests/test_demo_pairing.py` (natural subject sort, positional pairing, exact reproduction of
+the original 5-patient pairing, rebuild-script dry-run and populated-database guard). Docker
+only (no local venv on the new owner's machine); Docker Desktop at ~6 GB RAM, no API key in
+the test containers:
+
+Docker, fast subset (`-m "not slow"`, one worker):
+```
+221 passed, 2 failed, 79 deselected in 53.83s   # before twin.db was handed over
+2 passed in 24.89s                              # those 2, re-run once twin.db was in place
+```
+
+Docker, slow tests (`-m slow`, one container per file, `OMP_NUM_THREADS=8`):
+```
+tests/test_emr_pipeline.py              22 passed in 275.70s
+tests/test_genomics_pipeline.py         24 passed in 68.38s
+tests/test_wearable_pipeline.py         26 passed in 39.98s
+tests/test_governance.py                 4 passed in 208.04s
+tests/test_simulated_gap_demo.py         1 passed in 61.35s
+tests/test_digital_twin_orchestrate.py   2 passed in 240.78s
+```
+
+All 302 tests (223 fast + 79 slow), across all fifteen test files, pass. The 2 failures in the
+first fast run were both real-database leak tests
+(`test_api_responses_never_leak_a_raw_patient_identifier_end_to_end`,
+`test_ask_and_evidence_responses_never_leak_a_raw_patient_identifier_end_to_end`) failing only
+because `twin.db` hadn't been handed over yet; they passed against a container-local copy of it
+afterwards. Every slow test ran against a full copy of `data/` mounted in place of the real one;
+the live `twin.db`'s sha256 was identical before and after every step. Not run as a single
+`pytest` invocation: at Docker Desktop's original 2 GB the full suite was killed (out of memory,
+exit 137) about a third of the way through, and `-n auto` (22 workers) pushed the container to
+the edge of its memory limit within minutes and was stopped by hand.
+
 ## Known Issues / Blockers
+
+- **Running the test suite against the real `data/` directory writes to the real
+  `data/processed/twin.db`** (found in Phase 16E). The slow pipeline tests call
+  `log_audit_event()` without a session, which falls back to the project database, and
+  `test_ask_and_evidence_responses_never_leak_a_raw_patient_identifier_end_to_end` posts to the
+  real `/ask` endpoint (with a mocked Claude client), which writes one audit row per patient.
+  So `docker compose run --rm app pytest`, as documented, quietly adds audit rows to the demo
+  database each time. Harmless to the demo's content, but it does change the file. 16E worked
+  around it by testing against copies (`DATABASE_URL` pointing at a temp copy, or a copied
+  `data/` mounted instead of the real one); a lasting fix would point the test session at a
+  temporary database by default.
+- **PyTorch thread oversubscription in Docker on many-core hosts** (found in Phase 16E). With no
+  `OMP_NUM_THREADS` set, torch starts one thread per reported CPU (22 on the new owner's
+  machine), and Bio_ClinicalBERT ran about 43 times slower than at 8 threads. This affects
+  every EMR pipeline run in Docker -- the slow tests, `scripts/rebuild_demo_db.py`, and any
+  future in-app pipeline trigger -- not just tests. Not yet fixed in project config; the likely
+  fix is `ENV OMP_NUM_THREADS=8` in `docker/Dockerfile` (or the same in
+  `docker-compose.yml`). Until then, pass `-e OMP_NUM_THREADS=8` by hand.
+- Docker Desktop needs about 6 GB of RAM for the slow tests (at 2 GB the full suite was killed by
+  the out-of-memory killer), and `pytest -n auto` should not be used in Docker on a many-core
+  host with limited RAM -- each worker loads its own copy of the NLP models.
 
 - `POST /patient/{id}/ask` (Phase 16B) is the first endpoint in this API that costs real money
   per call and the first with no built-in authentication protecting that cost -- `ENABLE_PATIENT_QA`
@@ -1937,12 +2049,11 @@ handed to the user for this phase is still outstanding on a real browser, though
   `GET /patient/{id}/identity-mapping` and shown in the UI -- the limitation itself is unchanged,
   it's just no longer only documented in this file's prose. Per the user's explicit choice, no
   genuinely linked data (synthetic or otherwise) was generated to replace it.
-- Phase 16D's redesigned `app/main.py` has not yet been clicked through in a real browser --
-  the Chrome browser automation extension was not connected in this environment, so
-  verification relied on the headless `AppTest`-based `tests/test_app_ui.py` suite (which does
-  run the real script against real response shapes, just never renders pixels) plus confirming
-  both local servers start cleanly with no exceptions. Do a real click-through (see the
-  verification checklist handed to the user for this phase) before treating 16D as fully done.
+- **Mostly resolved (Phase 16E):** Phase 16D's redesigned `app/main.py` has now been clicked
+  through in a real browser -- by the user on 2026-12-14, patient-1's Summary, Timeline, AI
+  insights, and Advanced tabs, all working. The Ask tab hasn't been exercised in a browser yet
+  (a live question costs money); until then it's covered only by the headless `AppTest`-based
+  `tests/test_app_ui.py` suite and the mocked-client API tests.
 - `orchestrate_twin_for_patient()` re-runs the *entire* wearable and genomics cohort pipelines
   (LSTM training across all subjects; PLINK/SnpEff/gseapy across the whole VCF) on every call
   unless `wearable_profiles`/`genomic_profiles` are passed in from a previous run -- calling it in
@@ -2053,20 +2164,28 @@ handed to the user for this phase is still outstanding on a real browser, though
 
 ## Next Steps
 
-- **In progress: Phase 16 (clinician-facing redesign + per-patient Ask).** 16A (data
-  foundation), 16B (patient Q&A backend), 16C (new read endpoints), and 16D (UI redesign) are
-  complete -- see their own completed notes and Test Status above. Remaining, per the approved
-  plan:
+- **Phase 16 (clinician-facing redesign + per-patient Ask): 16A-16E complete** -- see their own
+  completed notes and Test Status above. Remaining:
   - **Carried over from 16B:** re-run `scripts/run_patient_qa_question_sweep.py` to completion
     (all 5 patients x all 10 questions) once the Anthropic account has credits again -- it ran
     out partway through patient-4 while verifying that phase (see Known Issues); the bug it was
     built to catch is already found and fixed, this is just finishing the verification. Not run
     again in 16C or 16D (explicit user instruction: don't run the live sweep unless asked).
-  - **Carried over from 16D:** a real browser click-through of the redesigned UI -- not done
-    this sub-phase since the Chrome browser automation extension wasn't connected (see Known
-    Issues). The verification checklist handed to the user for 16D covers exactly this.
-  - **16E -- final verification:** full suite green, Docker 3-scenario check, PROGRESS.md +
-    README updates, commit.
+  - Try the Ask tab in the browser once there's a key with credit (costs a little per
+    question) -- the one tab the 2026-12-14 click-through didn't cover.
+- Set `OMP_NUM_THREADS` in the Docker config (see Known Issues) so EMR pipeline runs in Docker
+  aren't throttled on many-core hosts, and make the test suite use a temporary database by
+  default, so running it can never change the real `twin.db`.
+- First real run of `scripts/rebuild_demo_db.py` (Phase 16E) -- against a scratch
+  `DATABASE_URL` first, never the real `twin.db` -- to confirm it reproduces the current
+  5-patient twins end to end. `HANDOFF.md`'s from-scratch step 6 (hand-pasted Python with the
+  old hard-coded ID lists) could then just point at this script.
+- Grow the cohort past 5 patients (plan agreed at handoff): real 1000 Genomes data in place of
+  the hand-crafted VCF, more Synthea patients, and the remaining Wearable Exam Stress subjects
+  (the dataset has 10 in total). The positional pairing and subject sort no longer cap this at
+  5 (Phase 16E); still to handle: `patient_id`s sort as text in a few places (`patient-10`
+  before `patient-2`, display order only), `NUM_PRINCIPAL_COMPONENTS`, and tests asserting
+  exactly 5.
 - Swap the hand-crafted `data/raw/genomics/5patients_test.vcf.gz` for a real 1000 Genomes subset
   once a working source is found, so pathway enrichment produces non-trivial scores -- if the
   replacement covers more than chr21, `data/raw/genomics_snpeff_db/GRCh37.75/` needs the matching

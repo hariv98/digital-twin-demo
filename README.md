@@ -187,6 +187,21 @@ overrides, then a local conda env fallback (see `config.py`) -- already installe
 image (`docker/Dockerfile`'s `apt-get install plink1.9 snpeff default-jre-headless`); install both
 locally too if running the genomics pipeline outside Docker.
 
+### Rebuilding the database from raw data
+
+`scripts/rebuild_demo_db.py` rebuilds the database end to end from `data/raw/`: it checks every
+input first, pairs the three datasets with the demo convention (see "Identity mapping" below),
+runs migrations, records identity mappings, and builds one twin per patient. It refuses to
+touch a database that already has twins unless you pass `--append`, and only calls Claude
+(paid) with `--with-hypotheses`. Start with a dry run, which writes nothing:
+
+```bash
+docker compose run --rm -e OMP_NUM_THREADS=8 app python scripts/rebuild_demo_db.py --dry-run
+```
+
+To rebuild without touching `data/processed/twin.db`, point `DATABASE_URL` at a different file
+(for example `-e DATABASE_URL=sqlite:////app/data/processed/rebuild_test.db`).
+
 ## Local development setup (without Docker)
 
 ```bash
@@ -404,6 +419,18 @@ Tests that run a real ML pipeline (EMR/wearable/genomics, end to end) are marked
 pytest -m "not slow"               # fast subset, seconds
 pytest -m "not slow" -n auto       # same, in parallel (needs pytest-xdist, already in requirements.txt)
 ```
+
+Three things to know before running tests in Docker (all found during Phase 16E, see PROGRESS.md):
+
+- **The suite writes audit rows to whatever database it finds**, including the real
+  `data/processed/twin.db` if your `./data` folder is mounted. To keep that file unchanged,
+  mount a copy of `data/` instead, e.g.
+  `docker run --rm -v /path/to/data_copy:/app/data digital-twin-demo-app pytest`.
+- **Set `OMP_NUM_THREADS=8`** (`-e OMP_NUM_THREADS=8`) on a machine with many CPU cores.
+  Without it, PyTorch starts one thread per core, and the slow tests can run more than 40 times
+  slower.
+- **Give Docker Desktop about 6 GB of RAM** for the slow tests, and don't use `-n auto` in
+  Docker: each worker loads its own copy of the NLP models.
 
 Run the full suite, including the slow tests, at least once before committing. Covers every
 phase (EMR, wearable, genomics, digital twin + orchestration, fusion layer, patient Q&A,
